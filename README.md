@@ -6,6 +6,8 @@
 
 [专题研究 · 方案 B 用 A 股科技 ETF 替换纳指](research/tech/README.md)
 
+[固定止盈与再平衡](research/sell_rules/README.md) · [估值与溢价卖点](research/exits/README.md) · [离线溢价计算器](research/exits/premium.html) · [黄金卖点研究](research/gold/README.md)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。
