@@ -12,9 +12,11 @@ from etf_analyzer.analysis import analyze_universe, compute_return_metrics
 from etf_analyzer.backtest import (
     backtest_buy_and_hold,
     backtest_dca,
+    backtest_hybrid_plan,
     backtest_ma_trend,
     backtest_momentum_rotation,
     backtest_rebalanced_portfolio,
+    backtest_risk_parity,
     run_default_backtests,
 )
 from etf_analyzer.data import MarketDataset, build_dataset
@@ -180,3 +182,34 @@ def test_end_to_end_analysis_backtest_and_report(tmp_path: Path) -> None:
     ):
         chart_file = tmp_path / "out" / "charts" / chart
         assert chart_file.exists() and chart_file.stat().st_size > 5_000
+
+
+def test_risk_parity_no_lookahead() -> None:
+    ds = _make_synthetic_dataset(220)
+    res1 = backtest_risk_parity(
+        ds.close, ["510300.SH", "512890.SH"], name="RP1", vol_window=40, rebalance="quarterly"
+    )
+    modified = ds.close.copy()
+    modified.iloc[-15:, 0] *= 3.0
+    res2 = backtest_risk_parity(
+        modified, ["510300.SH", "512890.SH"], name="RP2", vol_window=40, rebalance="quarterly"
+    )
+    cutoff = ds.close.index[-16]
+    pd.testing.assert_series_equal(
+        res1.nav.loc[:cutoff], res2.nav.loc[:cutoff], check_names=False
+    )
+
+
+def test_hybrid_plan_execution() -> None:
+    ds = _make_synthetic_dataset(300)
+    res = backtest_hybrid_plan(
+        ds.close,
+        {"510300.SH": 0.5, "512890.SH": 0.5},
+        name="Hybrid5050",
+        initial_capital=100_000.0,
+        monthly_dca=2_000.0,
+    )
+    assert res.extra["total_invested"] > 100_000.0
+    assert res.extra["final_wealth"] > 0.0
+    assert res.extra["xirr"] is not None
+    assert len(res.nav) == len(ds.close)

@@ -1,15 +1,16 @@
-"""A股代表性宽基 ETF 与红利 ETF 标的池定义。"""
+"""A股宽基 ETF、红利 ETF 与跨市场 QDII/黄金 ETF 标的池定义。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Literal
 
-Category = Literal["broad", "dividend"]
+Category = Literal["broad", "dividend", "global"]
 
 CATEGORY_LABELS: dict[Category, str] = {
     "broad": "宽基ETF",
     "dividend": "红利ETF",
+    "global": "跨境/黄金ETF",
 }
 
 
@@ -129,12 +130,49 @@ DIVIDEND_ETFS: tuple[ETFInfo, ...] = (
     ),
 )
 
+# 代表性跨境美股 QDII 与黄金 ETF（用于跨市场低相关资产配置与风险平价）
+GLOBAL_ETFS: tuple[ETFInfo, ...] = (
+    ETFInfo(
+        thscode="513100.SH",
+        name="国泰纳斯达克100ETF",
+        short_name="纳指ETF",
+        category="global",
+        benchmark="纳斯达克100",
+        style_note="美股科技成长QDII",
+    ),
+    ETFInfo(
+        thscode="159941.SZ",
+        name="广发纳斯达克100ETF",
+        short_name="广发纳指ETF",
+        category="global",
+        benchmark="纳斯达克100",
+        style_note="美股科技成长QDII",
+    ),
+    ETFInfo(
+        thscode="513500.SH",
+        name="博时标普500ETF",
+        short_name="标普500ETF",
+        category="global",
+        benchmark="标普500",
+        style_note="美股核心大盘QDII",
+    ),
+    ETFInfo(
+        thscode="518880.SH",
+        name="华安黄金ETF",
+        short_name="黄金ETF",
+        category="global",
+        benchmark="上海金Au99.99",
+        style_note="避险大宗商品资产",
+    ),
+)
+
 DEFAULT_ETFS: tuple[ETFInfo, ...] = BROAD_ETFS + DIVIDEND_ETFS
-ETF_BY_CODE: dict[str, ETFInfo] = {etf.thscode: etf for etf in DEFAULT_ETFS}
+FULL_ETFS: tuple[ETFInfo, ...] = BROAD_ETFS + DIVIDEND_ETFS + GLOBAL_ETFS
+ETF_BY_CODE: dict[str, ETFInfo] = {etf.thscode: etf for etf in FULL_ETFS}
 
 
 def get_universe(
-    category: Literal["all", "broad", "dividend"] = "all",
+    category: Literal["all", "broad", "dividend", "global", "full"] = "all",
     codes: list[str] | None = None,
 ) -> list[ETFInfo]:
     """按类别或自定义代码列表返回 ETF 标的池。"""
@@ -149,12 +187,15 @@ def get_universe(
             if code in ETF_BY_CODE:
                 result.append(ETF_BY_CODE[code])
             else:
+                fallback_cat: Category = (
+                    category if category in ("broad", "dividend", "global") else "broad"
+                )
                 result.append(
                     ETFInfo(
                         thscode=code,
                         name=code,
                         short_name=code,
-                        category="broad" if category == "broad" else "dividend",
+                        category=fallback_cat,
                         benchmark="自定义",
                         style_note="自定义标的",
                     )
@@ -165,4 +206,8 @@ def get_universe(
         return list(BROAD_ETFS)
     if category == "dividend":
         return list(DIVIDEND_ETFS)
+    if category == "global":
+        return list(GLOBAL_ETFS)
+    if category == "full":
+        return list(FULL_ETFS)
     return list(DEFAULT_ETFS)

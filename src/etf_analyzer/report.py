@@ -140,6 +140,7 @@ def _plot_risk_return_scatter(analysis: AnalysisBundle, out_path: Path) -> None:
     for cat_key, color, label in (
         ("broad", BROAD_COLOR, "宽基ETF"),
         ("dividend", DIVIDEND_COLOR, "红利ETF"),
+        ("global", "#059669", "跨境/黄金ETF"),
     ):
         sub = df[df["category_key"] == cat_key]
         if sub.empty:

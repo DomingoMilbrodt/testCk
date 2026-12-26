@@ -157,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # fetch
     p_fetch = sub.add_parser("fetch", help="拉取并缓存 ETF 历史行情与分红记录")
-    p_fetch.add_argument("--category", choices=["all", "broad", "dividend"], default="all")
+    p_fetch.add_argument("--category", choices=["all", "broad", "dividend", "global", "full"], default="full")
     p_fetch.add_argument("--codes", help="逗号分隔自定义代码，如 510300.SH,512890.SH")
     p_fetch.add_argument("--years", type=int, default=5, help="回溯自然年数（默认 5）")
     p_fetch.add_argument("--start", help="起始日期 yyyy-MM-dd")
@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="执行完整流程：取数/读缓存 -> 分析 -> 回测 -> 输出图表与报告")
-    p_run.add_argument("--category", choices=["all", "broad", "dividend"], default="all")
+    p_run.add_argument("--category", choices=["all", "broad", "dividend", "global", "full"], default="full")
     p_run.add_argument("--codes", help="逗号分隔自定义代码，如 510300.SH,512890.SH")
     p_run.add_argument("--years", type=int, default=5, help="回溯自然年数（默认 5）")
     p_run.add_argument("--start", help="起始日期 yyyy-MM-dd")

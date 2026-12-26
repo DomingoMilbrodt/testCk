@@ -12,7 +12,3 @@ build/
 .env
 .env.local
 *.secret
-
-# Local cached market data & generated artifacts
-data/
-outputs/
