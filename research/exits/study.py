@@ -58,7 +58,7 @@ def signals(assets='',high=.90,low=.70,delay=2,window=60,premium=None,remain=.5,
         N:np.minimum(np.where(na,.5,1),np.where(block,remain,1)),
         A:np.where(ai,.5,1)},index=dates)
 
-def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None):
+def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None):
     w0=weights[plan].copy()
     if params.get('switch'):w0.setdefault(A,0.)
     codes=list(w0)
@@ -103,9 +103,15 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
     for i,dt in enumerate(days):
         p=px[start+i]
         cash=cash*growth[i]+flows[i]
+        # 上一日持仓估值含应收分红。到账时只改变可用现金，不重复计入资产。
+        parked = 0.
+        if reserve is not None:
+            parked, paid = reserve.open_day(dt)
+            cash += paid
+            parked -= paid
         if trade[i]:
             prior=px[start+i-1]
-            gap=goals[i]*(qty@prior+cash)-qty*prior
+            gap=goals[i]*(qty@prior+cash+parked)-qty*prior
             for j in np.argsort(gap):
                 if not (quarters[i] or changes[i,j]):continue
                 units=int(max(-gap[j],0)/prior[j]//100)*100
@@ -113,6 +119,15 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
                     v=units*p[j];fee=charge(v)
                     cash+=v-fee;qty[j]-=units;fees+=fee
                     logs.append((plan,label,dt,codes[j],-units,p[j],fee))
+            if reserve is not None:
+                reduced = goals[i].sum() < 1 - 1e-9
+                need = 0.
+                for j in range(len(w)):
+                    if (months[i] or changes[i,j]) and not (j==0 and block[i]):
+                        order = int(max(0,gap[j])/prior[j]//100)*100*prior[j]
+                        if order:
+                            need += order + charge(order)
+                cash += reserve.release(need-cash, reduced)
             for j in np.argsort(-gap):
                 if not (months[i] or changes[i,j]) or (j==0 and block[i]):continue
                 units=int(max(0,min(cash,gap[j]))/prior[j]//100)*100
@@ -121,8 +136,12 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
                     v=units*p[j];fee=charge(v)
                     qty[j]+=units;cash-=v+fee;fees+=fee
                     logs.append((plan,label,dt,codes[j],units,p[j],fee))
+            if reserve is not None:
+                cash -= reserve.invest(cash, reduced)
             assert cash>=-1e-6 and min(qty)>=0
         value[i]=cash+qty@p
+        if reserve is not None:
+            value[i] += reserve.close_day(cash)
     previous=np.r_[0,value[:-1]]
     nav=np.cumprod(1+(value-(previous+flows))/np.where(previous>0,previous,flows))
     dd=nav/np.maximum.accumulate(np.maximum(nav,1))-1
