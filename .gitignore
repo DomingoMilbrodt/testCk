@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+
+# Secrets & environment
+.env
+.env.local
+*.secret
+
+# Local cached market data & generated artifacts
+data/
+outputs/
