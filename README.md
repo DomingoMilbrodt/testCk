@@ -1,76 +1,44 @@
-# A股宽基、红利与跨市场 ETF 分析与回测实验室 (`a-share-etf-lab`)
+# ETF 分析与回测实验室
 
-基于 GitHub 免费开源财经数据接口库 **[akfamily/akshare](https://github.com/akfamily/akshare)**（零 API Key、开箱即用）构建的 A 股宽基 ETF、红利 ETF 与跨市场 QDII/黄金 ETF 历史行情获取、估值分析、策略回测与可视化报告项目。
+[主报告](outputs/report.md) · [策略调整与执行规则](STRATEGY.md) · [整手账户结果](outputs/practical.csv) · [逐笔订单](outputs/orders.csv) · [滚动检验](outputs/rolling_B.csv) · [倒波动率参考权重](outputs/inverse_weights.csv)
 
-## 项目特性
+项目覆盖 6 只宽基、6 只红利、3 只美股 QDII 和 1 只黄金 ETF。v0.4 将研究用净值和可成交的场内价格分开。历史结果仅用于比较假设，不构成投资建议。
 
-- **完全免费、零 API Key 的多源容错客户端** ([`client.py`](src/etf_analyzer/client.py))
-  - 基于开源 `akshare` 封装自动降级链路：主源腾讯财经前复权日线 (`stock_zh_a_hist_tx`, `adjust="qfq"`) → 备源东方财富 (`fund_etf_hist_em`) → 备源新浪财经 (`fund_etf_hist_sina`)。
-  - 同时集成新浪全市场 1,700+ ETF 目录检索 (`fund_etf_category_sina`) 与天天基金历史分红明细 (`fund_open_fund_info_em`)。
-- **完整标的池与已缓存历史数据** ([`universe.py`](src/etf_analyzer/universe.py) & `data/`)
-  - **宽基 ETF (6 只)**：沪深300 (`510300.SH`)、上证50 (`510050.SH`)、中证500 (`510500.SH`)、中证1000 (`512100.SH`)、创业板 (`159915.SZ`)、科创50 (`588000.SH`)。
-  - **红利 ETF (6 只)**：上证红利 (`510880.SH`)、红利低波 (`512890.SH`)、中证红利 (`515080.SH`)、红利ETF易方达 (`515180.SH`)、深红利 (`159905.SZ`)、红利低波50 (`515450.SH`)。
-  - **跨境/黄金 ETF (4 只)**：国泰纳指 (`513100.SH`)、广发纳指 (`159941.SZ`)、博时标普500 (`513500.SH`)、华安黄金 (`518880.SH`)。
-  - 仓库已内置最新缓存的日线 CSV、历史分红 JSON 与 20 年指数 PE/PB 估值数据（`data/`），以及完整回测报告与高清图表（`outputs/`）。
-- **零未来函数回测引擎** ([`backtest.py`](src/etf_analyzer/backtest.py))
-  - 买入持有 (`backtest_buy_and_hold`)
-  - 固定比例再平衡组合 (`backtest_rebalanced_portfolio`)
-  - 倒波动率风险平价 (`backtest_risk_parity`)
-  - 折中分批建仓 + 回调/时间兜底 + 季度再平衡 (`backtest_hybrid_plan`)
-  - 定期定额定投 & 精确现金流年化 XIRR (`backtest_dca`)
-  - 动量轮动 (`backtest_momentum_rotation`) & 双均线趋势择时 (`backtest_ma_trend`)
-- **专题量化研究脚本** (`research/`)
-  - [`strategy_research.py`](research/strategy_research.py)：A 股宽基/红利多策略诊断与参数稳健性检验
-  - [`us_qdii_comparison.py`](research/us_qdii_comparison.py)：纳指/标普500 QDII 与跨市场（美股+红利低波+黄金）5 年/8 年回测
-  - [`dca_vs_wait_dip.py`](research/dca_vs_wait_dip.py)：10 年滚动 3 年期实测：立刻满仓 vs 12 月定投 vs 等回调抄底 vs 年线智能定投
-  - [`hybrid_plan_backtest.py`](research/hybrid_plan_backtest.py)：折中建仓方案（存量 10 万 + 月定投 3,000）全周期与 53 滚动起点实测
-  - [`pe_pb_valuation_backtest.py`](research/pe_pb_valuation_backtest.py)：20 年历史 PE/PB 分位建仓与“等低估 vs 中枢位立刻买”实证对比
-  - [`quarter_timing_backtest.py`](research/quarter_timing_backtest.py)：每季度不同买入/再平衡时点与 1~12 月季节性规律回测
+## 复现仓库中的报告
 
-## 快速开始
-
-### 1. 安装依赖（无需任何 API Key）
+在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。
 
 ```bash
-python3 -m venv .venv
+python -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
+python -m pytest -q
+etf-lab run --category full --start 2021-12-26 --end 2026-12-26
+python research/practical.py --rolling
+python research/strategy_research.py
 ```
 
-### 2. 运行分析与回测
+只分析 2025 年或使用不同券商费率时，指定独立输出路径即可保留原结果。
 
 ```bash
-# 搜索全市场 ETF 代码与最新成交额
-etf-lab search 红利低波
-
-# 拉取全部 16 只标的（宽基+红利+纳指/标普/黄金）近 5 年行情并缓存
-etf-lab fetch --category full --years 5
-
-# 执行完整分析、回测并刷新 outputs/report.md 与图表（默认优先使用本地 data/ 缓存；加 --refresh 强制更新）
-etf-lab run --category full --years 5
-
-# 仅跑 A 股宽基 + 红利 12 只标的
-etf-lab run --category all --years 5
+etf-lab run --start 2025-01-01 --end 2025-12-31 --fee-bps 5 --dca-amount 3000 --output-dir outputs/2025
+python research/practical.py --initial 100000 --monthly 3000 --minimum 0 --band 0.05 --out outputs/no_minimum
 ```
 
-### 3. 运行专题研究与单元测试
+## 数据及复权
 
-```bash
-pytest
-python research/hybrid_plan_backtest.py
-python research/pe_pb_valuation_backtest.py
-python research/quarter_timing_backtest.py
-```
+- 默认 `run` 查近五年，日期会随运行日滚动。缓存范围不足时提示刷新。用上面的固定日期可复现快照。需要更新时运行 `etf-lab run --category full --years 5 --refresh --data-dir data-latest --output-dir outputs/latest`。单独抓取一组标的会更新该目录的缓存清单。
+- `etf-lab search 红利低波` 可查代码。`fetch` 支持多行情源，主回测只接受腾讯 qfq 和完整的分红查询结果，拒绝新浪未复权兜底及混合口径。行情和分红通过 AKShare 获取。
+- [收益模块](src/etf_analyzer/returns.py) 在完整缓存上先加回晚于各日的每份现金分红，再用（当日还原收盘价 + 当日每份派息）除以前日还原收盘价，逐日累乘后截取区间。假定腾讯采用加法前复权，拆并份额由行情源调整。除息日即可再投是简化假设。末日均价核查和份额变化检查只能发现部分异常。分红源返回空记录时按零次处理，仍可能漏报。未独立核对官方全收益指数。
+- 使用 Python API 时，先 `prepare_returns(DataRepository().load_cached(FULL_ETFS))`，再将所得数据传给 `analyze_universe` 和 `run_default_backtests`。转换后的 `close` 是收益指数，原始行情保留在 `bars` 中。整手模拟需使用另行校验的场内价格。
 
-## 目录结构
+## 回测约定
 
-```text
-├── pyproject.toml
-├── src/etf_analyzer/    # 核心包：标的池、AKShare客户端、缓存、统计分析、回测引擎、图表报告、CLI
-├── tests/               # 单元测试与零未来函数验证
-├── research/            # 6 份专题实证研究脚本（跨市场/定投/抄底/折中方案/PE-PB估值/季度时点）
-├── data/                # 已拉取的 16 只 ETF 前复权日线 CSV、分红记录及 20 年 PE/PB 历史估值数据
-└── outputs/             # 最新回测报告 (report.md)、指标 CSV 与 5 张高清中文可视化图表
-```
+1. 主表按共同交易日对齐，满 63 日时留 61 日预热，随后同时建仓。更短区间只运行静态策略。定投和单品统计使用各自完整区间。类别等权为每日等权指数，不含交易成本。
+2. 动量仅在宽基和红利中选取。均线、动量、逆波动率用前日及以前数据，旧持仓计入成交日涨跌，收盘按目标调仓。主表近似按单边费率乘以买卖权重变化之和计费，允许零碎份额。首次费用以建仓前本金为基准计入累计收益和回撤。期末不模拟清算。
+3. CAGR 使用实际天数除以 365.2425。日波动率和夏普以 252 个交易日折算。XIRR 使用实际现金流日期和 365 天年基准。时间加权回撤剔除外部入金，保留交易损益和费用。
+4. [整手模拟](src/etf_analyzer/execution.py) 引入现金利息、整手、最低佣金、滑点和可选溢价限制。参数和样本局限见 [执行规则](STRATEGY.md)。两张表使用不同本金流、再平衡和费用假设，不能混用。
 
-> **风险提示**：本项目仅供量化研究与历史数据回测参考，不构成任何投资建议。
+## 其他研究
+
+`research/` 中的分批建仓、等待回调、季度择时和跨市场长序列脚本需要在线行情。PE/PB 研究另用天天基金单位净值及分红和乐咕乐股估值，前月估值决定次月末的模拟成交。月度回撤不含月内低点，估值历史可能经过事后修订。遇到分红或份额口径无法确认时请核对源数据。参数筛选、事后分段和重叠窗口均不能替代未来独立样本验证。

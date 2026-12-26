@@ -1,4 +1,4 @@
-"""20年真实历史回测：按 PE / PB 分位点建仓（严格零未来函数，使用滚动历史分位 + ETF前复权含分红净值）。
+"""20年真实历史回测：按 PE / PB 分位点建仓（前月估值信号，使用滚动历史分位 + ETF前复权含分红净值）。
 
 对比两个核心问题：
 1. 条件未来收益：在 低估区(PE<30%) / 类似当前位置(PE 40%~65% 且 PB低位) / 高估区(PE>70%) 买入并持有 3 年 / 5 年，收益与回撤差多少？
@@ -42,12 +42,14 @@ def _build_exact_total_return_nav(ticker: str) -> pd.Series:
                 if not ex_s or ex_s in ("---", "nan", "None"):
                     continue
                 m = re.search(r"(?:派现金|派|分红)[^\d]*([0-9]+(?:\.[0-9]+)?)", str(row.get("每10份分红", "")))
+                if not m:
+                    raise ValueError("无法解析每份派息金额")
                 if m:
                     per_share_div = float(m.group(1)) / 10.0
                     dt = pd.Timestamp(ex_s)
                     div_map[dt] = div_map.get(dt, 0.0) + per_share_div
-    except Exception:
-        pass
+    except Exception as exc:
+        raise ValueError(f"{ticker} 分红数据不可用") from exc
 
     # 严格按除息日做乘法红利再投资：r_t = (NAV_t + div_t) / NAV_{t-1} - 1
     unit = nav_df["unit_nav"].to_numpy(dtype=float)
@@ -99,7 +101,7 @@ def load_monthly_etf_and_valuation(
     )
     merged["month"] = merged["ym"].astype(str)
 
-    # 严格零未来函数：用截至当月的过去 60 个月（5年）滚动历史计算 PE/PB 分位点
+    # 前月估值信号：用截至当月的过去 60 个月（5年）滚动历史计算 PE/PB 分位点
     for col, out_col in [
         ("滚动市盈率", "pe_pct_5y"),
         ("等权滚动市盈率", "pe_eq_pct_5y"),
@@ -108,20 +110,22 @@ def load_monthly_etf_and_valuation(
     ]:
         vals = merged[col].to_numpy(dtype=float)
         pcts = np.full(len(vals), np.nan)
-        for i in range(36, len(vals)):
-            win = vals[max(0, i - 60) : i + 1]
+        for i in range(59, len(vals)):
+            win = vals[max(0, i - 59) : i + 1]
             pcts[i] = float((win <= vals[i]).mean()) * 100.0
         merged[out_col] = pcts
 
-    # 同样计算近 10 年（120个月，至少 60 个月）滚动分位作为稳健性参考
+    # 同样计算近 10 年（120个月，满 120 个月）滚动分位作为稳健性参考
     for col, out_col in [("滚动市盈率", "pe_pct_10y"), ("市净率", "pb_pct_10y")]:
         vals = merged[col].to_numpy(dtype=float)
         pcts = np.full(len(vals), np.nan)
-        for i in range(60, len(vals)):
-            win = vals[max(0, i - 120) : i + 1]
+        for i in range(119, len(vals)):
+            win = vals[max(0, i - 119) : i + 1]
             pcts[i] = float((win <= vals[i]).mean()) * 100.0
         merged[out_col] = pcts
 
+    if not merged["ym"].diff().iloc[1:].map(lambda d: d.n == 1).all():
+        raise ValueError("估值或净值月份不连续")
     return merged
 
 
@@ -133,9 +137,10 @@ def analyze_index_valuation(df: pd.DataFrame, title: str, *, hold_months: int = 
         f"PB={latest['市净率']:.2f} (5年分位 {latest['pb_pct_5y']:.1f}%, 10年分位 {latest['pb_pct_10y']:.1f}%)"
     )
 
+    print("以前月估值在次月末模拟成交。重叠持有窗口不独立，月度回撤不含月内低点。")
     prices = df["etf_close"].to_numpy(dtype=float)
-    pe_pct = df["pe_pct_5y"].to_numpy(dtype=float)
-    pb_pct = df["pb_pct_5y"].to_numpy(dtype=float)
+    pe_pct = df["pe_pct_5y"].shift(1).to_numpy(dtype=float)
+    pb_pct = df["pb_pct_5y"].shift(1).to_numpy(dtype=float)
 
     # 计算每个起点持有 hold_months 的未来年化收益与持有期最大回撤
     records = []
@@ -156,7 +161,7 @@ def analyze_index_valuation(df: pd.DataFrame, title: str, *, hold_months: int = 
         else:
             zone = "3.偏高区 (PE分位>65%)"
 
-        # 更细分：低PE+低PB vs 中PE+低PB（红利低波当前正是 PE~52%、PB~10%！）
+        # 更细分：低PE+低PB vs 中PE+低PB
         if pe_pct[i] < 30 and pb_pct[i] < 30:
             combo_zone = "A.双低估 (PE<30%且PB<30%)"
         elif 35 <= pe_pct[i] <= 65 and pb_pct[i] < 35:
@@ -261,9 +266,9 @@ def analyze_index_valuation(df: pd.DataFrame, title: str, *, hold_months: int = 
                         wait_m = step
                 navs.append(cash + shares * px)
             nav_arr = np.array(navs)
-            tot = nav_arr[-1] / nav_arr[0] - 1.0
+            tot = nav_arr[-1] - 1.0
             cagr = (1.0 + tot) ** (12.0 / horizon) - 1.0
-            mdd = float(np.min(nav_arr / np.maximum.accumulate(nav_arr) - 1.0))
+            mdd = float(np.min(nav_arr / np.maximum.accumulate(nav_arr).clip(min=1.) - 1.0))
             return {
                 "cagr": cagr,
                 "mdd": mdd,

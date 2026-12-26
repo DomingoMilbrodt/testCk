@@ -1,6 +1,6 @@
 """滚动起点实证对比：一次性买入 vs 分批月定投 vs 等回调抄底买入长期持有 vs 智能定投。
 
-严格零未来函数，空仓等待期间按年化 2% 货币基金计息，真实反映“等跌到位”的踏空机会成本。
+前日信号，空仓等待期间按年化 2% 货币基金计息，真实反映“等跌到位”的踏空机会成本。
 """
 
 from __future__ import annotations
@@ -11,8 +11,9 @@ import numpy as np
 import pandas as pd
 
 from etf_analyzer.analysis import TRADING_DAYS_PER_YEAR, compute_drawdown_series
-from etf_analyzer.backtest import backtest_dca
+from etf_analyzer.backtest import backtest_dca, flow_nav
 from etf_analyzer.client import FreeMarketClient
+from etf_analyzer.returns import fetch_index
 
 FEE = 0.0005
 CASH_ANNUAL = 0.02
@@ -39,7 +40,7 @@ def simulate_wait_for_dd_from_t0(
     ma_below = np.zeros(len(prices), dtype=bool)
     if ma_trigger:
         ma_s = full_price.rolling(ma_trigger, min_periods=ma_trigger).mean()
-        ma_below = (full_price < ma_s).shift(1).iloc[t0_idx : end_idx + 1].fillna(False).to_numpy(dtype=bool)
+        ma_below = (full_price < ma_s).shift(1, fill_value=False).iloc[t0_idx : end_idx + 1].to_numpy(dtype=bool)
 
     cash = 1.0
     equity = 0.0
@@ -108,10 +109,10 @@ def simulate_wait_for_dd_from_t0(
         nav[i] = cash + equity
 
     nav_s = pd.Series(nav, index=prices.index)
-    years = (len(nav_s) - 1) / TRADING_DAYS_PER_YEAR
-    tot = float(nav_s.iloc[-1] / nav_s.iloc[0] - 1.0)
+    years = (nav_s.index[-1]-nav_s.index[0]).days / 365.2425
+    tot = float(nav_s.iloc[-1] - 1.0)
     cagr = (1.0 + tot) ** (1.0 / years) - 1.0 if years > 0 else 0.0
-    mdd = float(compute_drawdown_series(nav_s).min())
+    mdd = float(compute_drawdown_series(nav_s, initial=1.).min())
     return {
         "cagr": cagr,
         "total_return": tot,
@@ -163,8 +164,8 @@ def compare_smart_dca(price: pd.Series, name: str) -> dict[str, dict[str, float]
     final_v = vals[-1]
     cashflows.append((clean.index[-1].date(), final_v))
     smart_xirr = _compute_xirr(cashflows) or 0.0
-    mult_s = pd.Series(np.array(vals) / np.array(invs), index=clean.index)
-    smart_mdd = float(compute_drawdown_series(mult_s).min())
+    mult_s = flow_nav(pd.Series(vals, index=clean.index), pd.Series(invs,index=clean.index).diff().fillna(invs[0]))
+    smart_mdd = float(compute_drawdown_series(mult_s, initial=1.).min())
 
     return {
         "月定投": {
@@ -211,7 +212,7 @@ def main() -> None:
     ]
 
     for code, label in targets:
-        df, _ = client.get_etf_history(code, start_d, end_d)
+        df, _ = fetch_index(client, code, start_d, end_d)
         price = df["close"].dropna()
         print(f"\n==================== {label} ({price.index[0].date()} ~ {price.index[-1].date()}, 共 {len(price)} 日) ====================")
 

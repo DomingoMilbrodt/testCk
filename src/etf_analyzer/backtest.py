@@ -1,12 +1,4 @@
-"""A股宽基 ETF 与红利 ETF 历史行情回测引擎（严格零未来函数）。
-
-支持五类代表性策略：
-1. 买入持有 (Buy & Hold)
-2. 宽基+红利固定比例再平衡组合 (Core-Satellite / Barbell Rebalancing)
-3. 定期定额定投 (DCA — 含精确 XIRR 计算)
-4. 宽基-红利动量轮动策略 (Momentum Rotation + 可选均线风控滤波)
-5. 双均线趋势择时策略 (MA Trend Following)
-"""
+"""收盘成交策略、定投和分批配置回测。"""
 
 from __future__ import annotations
 
@@ -18,7 +10,6 @@ import numpy as np
 import pandas as pd
 
 from etf_analyzer.analysis import (
-    TRADING_DAYS_PER_YEAR,
     compute_drawdown_series,
     compute_return_metrics,
 )
@@ -43,7 +34,7 @@ class BacktestResult:
 
 
 def _compute_xirr(cashflows: list[tuple[date, float]]) -> float | None:
-    """使用牛顿-拉夫逊法计算不规则现金流年化收益率 (XIRR)。"""
+    """对定投现金流（多笔流出，最后一次清算）用二分法求年化收益。"""
     if len(cashflows) < 2:
         return None
     amounts = [cf[1] for cf in cashflows]
@@ -56,28 +47,20 @@ def _compute_xirr(cashflows: list[tuple[date, float]]) -> float | None:
     def npv(rate: float) -> float:
         return sum(a / ((1.0 + rate) ** t) for a, t in zip(amounts, years))
 
-    def d_npv(rate: float) -> float:
-        return sum(
-            -t * a / ((1.0 + rate) ** (t + 1.0))
-            for a, t in zip(amounts, years)
-            if t > 0
-        )
-
-    rate = 0.08
+    if years[-1] <= 0 or sum(a for a,t in zip(amounts, years) if t == years[-1]) <= 0:
+        return None
+    low, high = -.999999, 1.
+    while npv(high) > 0 and high < 1e12:
+        high *= 2
+    if npv(low) < 0 or npv(high) > 0:
+        return None
     for _ in range(100):
-        if rate <= -0.9999:
-            rate = -0.99
-        val = npv(rate)
-        deriv = d_npv(rate)
-        if abs(val) < 1e-9:
-            return float(rate)
-        if abs(deriv) < 1e-12:
-            break
-        step = val / deriv
-        rate -= step
-        if abs(step) < 1e-9:
-            return float(rate)
-    return float(rate) if -0.99 < rate < 10.0 else None
+        mid = (low + high) / 2
+        if npv(mid) > 0:
+            low = mid
+        else:
+            high = mid
+    return (low + high) / 2
 
 
 def _rebalance_dates(
@@ -104,123 +87,85 @@ def _rebalance_dates(
     return dates
 
 
-def backtest_buy_and_hold(
-    price: pd.Series,
-    *,
-    name: str,
-    fee_rate: float = 0.0005,
-    risk_free_rate: float = 0.02,
+def simulate_targets(
+    prices: pd.DataFrame, targets: pd.DataFrame, *, name: str, strategy_type: str,
+    fee_rate: float, risk_free_rate: float, cash_annual_rate: float = 0.,
+    extra: dict | None = None,
 ) -> BacktestResult:
-    """单只 ETF 买入持有回测（首日建仓扣除一次单边交易成本）。"""
-    clean = price.dropna()
-    if len(clean) < 2:
-        raise ValueError(f"{name}: 有效交易日不足 2 天，无法回测")
-    nav = (clean / clean.iloc[0]) * (1.0 - fee_rate)
-    nav.iloc[0] = 1.0 - fee_rate
-    rets = nav.pct_change().fillna(0.0)
-    dd = compute_drawdown_series(nav)
-    metrics = compute_return_metrics(nav, risk_free_rate=risk_free_rate)
-    return BacktestResult(
-        name=name,
-        strategy_type="buy_and_hold",
-        description=f"全仓买入并持有 {name}（单边费率 {fee_rate * 1e4:.1f} bps）",
-        nav=nav,
-        daily_returns=rets,
-        drawdown=dd,
-        metrics=metrics,
-        total_turnover=1.0,
-        total_fees=fee_rate,
-    )
-
-
-def backtest_rebalanced_portfolio(
-    close_df: pd.DataFrame,
-    weights: dict[str, float],
-    *,
-    name: str,
-    rebalance: Literal["none", "weekly", "monthly", "quarterly"] = "quarterly",
-    fee_rate: float = 0.0005,
-    risk_free_rate: float = 0.02,
-) -> BacktestResult:
-    """固定目标权重组合再平衡回测（仅使用共同有效交易日，精确扣减换手成本）。"""
-    codes = [c for c in weights if c in close_df.columns and weights[c] > 0]
-    if not codes:
-        raise ValueError(f"{name}: 无有效标的列可用于构建组合")
-
-    sub = close_df[codes].dropna(how="any")
-    if len(sub) < 2:
-        raise ValueError(f"{name}: 共同交易日不足 2 天")
-
-    raw_w = np.array([weights[c] for c in codes], dtype=float)
-    target_w = raw_w / raw_w.sum()
-
-    rets_df = sub.pct_change().fillna(0.0)
-    rebal_set = _rebalance_dates(sub.index, rebalance)
-
-    nav_values = np.zeros(len(sub), dtype=float)
-    current_w = target_w.copy()
-    nav = 1.0 - fee_rate  # 初始建仓成本
-    total_turnover = 1.0
-    total_fees = fee_rate
-    nav_values[0] = nav
-    trade_logs: list[dict[str, Any]] = [
-        {
-            "date": sub.index[0].strftime("%Y-%m-%d"),
-            "action": "INIT",
-            "turnover": 1.0,
-            "fee": fee_rate,
-        }
-    ]
-
-    for i in range(1, len(sub)):
-        dt = sub.index[i]
-        day_r = rets_df.iloc[i].to_numpy(dtype=float)
-
-        # 按当日涨跌幅计算组合净值与漂移后权重
-        port_ret = float(np.dot(current_w, day_r))
-        nav *= 1.0 + port_ret
-        drifted = current_w * (1.0 + day_r)
-        drifted_sum = float(drifted.sum())
-        if drifted_sum > 0:
-            current_w = drifted / drifted_sum
-
-        # 到再平衡日时于收盘调回目标权重（不影响当日收益，只影响次日起权重）
-        if dt in rebal_set:
-            turnover = float(np.abs(target_w - current_w).sum())
-            if turnover > 1e-6:
+    """目标行只在成交日出现，行内权重由前一日或更早的数据确定。"""
+    if not len(targets) or len(prices) < 2 or prices.index[0] != targets.index[0]:
+        raise ValueError(f"{name} 有效交易日不足，或首日缺少目标")
+    if not prices.columns.equals(targets.columns) or not targets.index.isin(prices.index).all():
+        raise ValueError("行情和指令未对齐")
+    if targets.isna().any().any() or (targets < 0).any().any() or (targets.sum(axis=1) > 1.000001).any():
+        raise ValueError("目标须非负且不能加杠杆")
+    if prices.isna().any().any() or (prices <= 0).any().any() or not 0 <= fee_rate < .5:
+        raise ValueError("行情或费率无效")
+    gross = prices.pct_change(fill_method=None).fillna(0).to_numpy() + 1
+    orders = {dt: row for dt, row in zip(targets.index, targets.to_numpy())}
+    assets = np.zeros(prices.shape[1])
+    cash = 1.
+    values, logs = [], []
+    turnover_sum = fees = 0.
+    for i, dt in enumerate(prices.index):
+        # 先结算原持仓的完整收盘到收盘收益，再执行预先确定的目标。
+        if i:
+            assets *= gross[i]
+            cash *= (1 + cash_annual_rate) ** ((dt - prices.index[i-1]).days / 365.2425)
+        if dt in orders:
+            w = orders[dt]
+            wealth = cash + assets.sum()
+            turnover = float(np.abs(w - assets / wealth).sum())
+            if turnover > 1e-10:
                 fee = turnover * fee_rate
-                nav *= 1.0 - fee
-                total_turnover += turnover
-                total_fees += fee
-                current_w = target_w.copy()
-                trade_logs.append(
-                    {
-                        "date": dt.strftime("%Y-%m-%d"),
-                        "action": "REBALANCE",
-                        "turnover": round(turnover, 6),
-                        "fee": round(fee, 6),
-                    }
-                )
-        nav_values[i] = nav
-
-    nav_series = pd.Series(nav_values, index=sub.index, name=name)
-    daily_returns = nav_series.pct_change().fillna(0.0)
-    dd = compute_drawdown_series(nav_series)
-    metrics = compute_return_metrics(nav_series, risk_free_rate=risk_free_rate)
-
+                fees += fee
+                turnover_sum += turnover
+                assets = wealth * (1 - fee) * w
+                cash = wealth * (1 - fee) * max(0., 1.-w.sum())
+                logs.append(dict(date=str(dt.date()), turnover=turnover, fee=fee,
+                                 selected=",".join(map(str, prices.columns[w > 0])) or "CASH",
+                                 weights=dict(zip(prices.columns, w))))
+        values.append(assets.sum() + cash)
+    nav = pd.Series(values, index=prices.index, name=name)
     return BacktestResult(
-        name=name,
-        strategy_type="rebalanced_portfolio",
-        description=f"目标权重再平衡组合（频率: {rebalance}，单边费率 {fee_rate * 1e4:.1f} bps）",
-        nav=nav_series,
-        daily_returns=daily_returns,
-        drawdown=dd,
-        metrics=metrics,
-        total_turnover=total_turnover,
-        total_fees=total_fees,
-        trades=pd.DataFrame(trade_logs),
-        extra={"weights": {c: float(w) for c, w in zip(codes, target_w)}},
+        name, strategy_type, "收盘调仓，次日起新持仓承担收益", nav,
+        nav / nav.shift(fill_value=1.) - 1, compute_drawdown_series(nav, initial=1.),
+        compute_return_metrics(nav, initial=1., risk_free_rate=risk_free_rate),
+        turnover_sum, fees, pd.DataFrame(logs), extra or {},
     )
+
+
+def backtest_buy_and_hold(price: pd.Series, *, name: str, fee_rate: float = .0005,
+                          risk_free_rate: float = .02) -> BacktestResult:
+    p = price.dropna().to_frame()
+    return simulate_targets(p, pd.DataFrame(1., index=p.index[:1], columns=p.columns),
+                            name=name, strategy_type="buy_and_hold",
+                            fee_rate=fee_rate, risk_free_rate=risk_free_rate)
+
+
+def backtest_rebalanced_portfolio(close_df: pd.DataFrame, weights: dict[str, float], *,
+                                  name: str, rebalance: str = "quarterly",
+                                  fee_rate: float = .0005, risk_free_rate: float = .02) -> BacktestResult:
+    w = pd.Series(weights, dtype=float)
+    if not w.index.isin(close_df.columns).all() or (w < 0).any() or w.sum() <= 0:
+        raise ValueError("组合权重无效或标的缺失")
+    w /= w.sum()
+    p = close_df[w.index].dropna()
+    dates = sorted(_rebalance_dates(p.index, rebalance).union(p.index[:1]))
+    return simulate_targets(p, pd.DataFrame([w] * len(dates), index=dates), name=name,
+                            strategy_type="rebalanced_portfolio", fee_rate=fee_rate,
+                            risk_free_rate=risk_free_rate, extra={"weights": w.to_dict()})
+
+
+def flow_nav(wealth: pd.Series, deposits: pd.Series) -> pd.Series:
+    """收盘入金，按 (期末市值 - 当日净入金) / 前日市值 链接，首日以初始本金为基准。"""
+    previous = wealth.shift(fill_value=0.)
+    before_fees = previous + deposits
+    # 市场变动先于入金。以旧份额计量当日总盈亏，首日以初始本金为分母。
+    base = previous.where(previous > 0, before_fees)
+    if (base <= 0).any():
+        raise ValueError("账户本金须为正")
+    return (1 + (wealth - before_fees) / base).cumprod()
 
 
 def backtest_dca(
@@ -273,14 +218,11 @@ def backtest_dca(
     cashflows.append((clean.index[-1].date(), final_value))
     xirr = _compute_xirr(cashflows)
 
-    # 净值比曲线 = 市值 / 累计投入本金（用于观察定投盈利倍数与最大回撤）
-    multiple = pd.Series(
-        np.where(invested_arr > 0, values / invested_arr, 1.0),
-        index=clean.index,
-        name=name,
-    )
-    dd = compute_drawdown_series(multiple)
-    base_metrics = compute_return_metrics(multiple, risk_free_rate=risk_free_rate)
+    deposits = pd.Series(invested_arr, index=clean.index).diff().fillna(amount_per_period)
+    multiple = flow_nav(pd.Series(values, index=clean.index, name=name), deposits)
+    dd = compute_drawdown_series(multiple, initial=1.)
+    base_metrics = compute_return_metrics(multiple, initial=1., risk_free_rate=risk_free_rate)
+    base_metrics["twr_total_return"] = base_metrics["total_return"]
     base_metrics["total_return"] = (
         (final_value - total_invested) / total_invested if total_invested > 0 else np.nan
     )
@@ -291,7 +233,7 @@ def backtest_dca(
         strategy_type="dca",
         description=f"每{('月' if freq == 'monthly' else '周')}定投 ¥{amount_per_period:,.0f}",
         nav=multiple,
-        daily_returns=multiple.pct_change().fillna(0.0),
+        daily_returns=multiple / multiple.shift(fill_value=1.) - 1.,
         drawdown=dd,
         metrics=base_metrics,
         total_turnover=float(len(trade_logs)),
@@ -309,273 +251,56 @@ def backtest_dca(
 
 
 def backtest_momentum_rotation(
-    close_df: pd.DataFrame,
-    *,
-    name: str = "宽基-红利动量轮动",
-    lookback: int = 20,
-    top_k: int = 2,
-    rebalance: Literal["weekly", "monthly"] = "monthly",
-    trend_ma: int | None = 60,
-    cash_annual_rate: float = 0.015,
-    fee_rate: float = 0.0005,
-    risk_free_rate: float = 0.02,
+    close_df: pd.DataFrame, *, name: str = "宽基-红利动量轮动", lookback: int = 20,
+    top_k: int = 2, rebalance: str = "monthly", trend_ma: int | None = 60,
+    cash_annual_rate: float = .015, fee_rate: float = .0005, risk_free_rate: float = .02,
+    start_idx: int = 0,
 ) -> BacktestResult:
-    """动量轮动策略回测（严格使用 t-1 日收盘数据生成 t 日权重，杜绝未来函数）。
-
-    规则：
-    - 在每个调仓日 t，基于截至 t-1 日收盘的近 lookback 日累计涨幅对候选 ETF 排序；
-    - 若开启 trend_ma，则仅保留 t-1 日收盘价高于其 trend_ma 日均线的标的；
-    - 选出得分最高的前 top_k 只标的等权持有；若无标的满足条件则空仓持有现金（享货币基金参考年化收益）。
-    """
-    if close_df.empty or len(close_df) <= max(lookback, trend_ma or 0) + 2:
-        raise ValueError(f"{name}: 历史数据长度不足以运行动量轮动回测")
-
-    sub = close_df.sort_index()
-    codes = list(sub.columns)
-    daily_rets = sub.pct_change(fill_method=None)
-    # 严格 shift(1) 确保 t 日决策只看到 t-1 日及之前的收盘价
-    mom_signal = (sub / sub.shift(lookback) - 1.0).shift(1)
-    if trend_ma is not None and trend_ma > 0:
-        ma_signal = sub.rolling(trend_ma, min_periods=trend_ma).mean().shift(1)
-        prev_close = sub.shift(1)
-        trend_ok = prev_close > ma_signal
-    else:
-        trend_ok = pd.DataFrame(True, index=sub.index, columns=codes)
-
-    rebal_set = _rebalance_dates(sub.index, rebalance)
-    warmup = max(lookback, trend_ma or 0) + 1
-    daily_cash_ret = (1.0 + cash_annual_rate) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
-
-    weights = np.zeros(len(codes), dtype=float)
-    cash_weight = 1.0
-    nav = 1.0
-    nav_list: list[float] = []
-    dates_used: list[pd.Timestamp] = []
-    total_turnover = 0.0
-    total_fees = 0.0
-    trade_logs: list[dict[str, Any]] = []
-
-    for i in range(warmup, len(sub)):
-        dt = sub.index[i]
-        # 1. 若当日为调仓日，依据 t-1 收盘信号调整当日开盘/期初持仓权重
-        if dt in rebal_set or i == warmup:
-            scores = mom_signal.iloc[i]
-            ok_row = trend_ok.iloc[i]
-            candidates = [
-                (code, float(scores[code]))
-                for code in codes
-                if pd.notna(scores[code]) and bool(ok_row[code]) and pd.notna(daily_rets.iloc[i][code])
-            ]
-            candidates.sort(key=lambda x: x[1], reverse=True)
-            selected = [c for c, _ in candidates[:top_k]]
-
-            new_weights = np.zeros(len(codes), dtype=float)
-            if selected:
-                w = 1.0 / len(selected)
-                for code in selected:
-                    new_weights[codes.index(code)] = w
-                new_cash = 0.0
-            else:
-                new_cash = 1.0
-
-            turnover = float(np.abs(new_weights - weights).sum())
-            if turnover > 1e-6:
-                fee = turnover * fee_rate
-                nav *= 1.0 - fee
-                total_turnover += turnover
-                total_fees += fee
-                trade_logs.append(
-                    {
-                        "date": dt.strftime("%Y-%m-%d"),
-                        "selected": ",".join(selected) if selected else "CASH",
-                        "turnover": round(turnover, 4),
-                        "fee": round(fee, 6),
-                    }
-                )
-            weights = new_weights
-            cash_weight = new_cash
-
-        # 2. 按当日真实涨跌幅结算收益并更新漂移权重
-        day_r = daily_rets.iloc[i].fillna(0.0).to_numpy(dtype=float)
-        port_ret = float(np.dot(weights, day_r)) + cash_weight * daily_cash_ret
-        nav *= 1.0 + port_ret
-
-        drifted = weights * (1.0 + day_r)
-        drifted_cash = cash_weight * (1.0 + daily_cash_ret)
-        total_w = float(drifted.sum()) + drifted_cash
-        if total_w > 0:
-            weights = drifted / total_w
-            cash_weight = drifted_cash / total_w
-
-        nav_list.append(nav)
-        dates_used.append(dt)
-
-    nav_series = pd.Series(nav_list, index=pd.DatetimeIndex(dates_used), name=name)
-    nav_series = nav_series / nav_series.iloc[0]
-    strat_rets = nav_series.pct_change().fillna(0.0)
-    dd = compute_drawdown_series(nav_series)
-    metrics = compute_return_metrics(nav_series, risk_free_rate=risk_free_rate)
-
-    return BacktestResult(
-        name=name,
-        strategy_type="momentum_rotation",
-        description=(
-            f"近 {lookback} 日动量选 Top {top_k}（{rebalance} 调仓"
-            + (f"，含 MA{trend_ma} 趋势风控" if trend_ma else "")
-            + "）"
-        ),
-        nav=nav_series,
-        daily_returns=strat_rets,
-        drawdown=dd,
-        metrics=metrics,
-        total_turnover=total_turnover,
-        total_fees=total_fees,
-        trades=pd.DataFrame(trade_logs),
-        extra={
-            "lookback": lookback,
-            "top_k": top_k,
-            "rebalance": rebalance,
-            "trend_ma": trend_ma,
-        },
-    )
+    p = close_df.sort_index().dropna()
+    start = max(start_idx, lookback + 1, trend_ma or 0)
+    if top_k < 1 or lookback < 1 or len(p) <= start + 1:
+        raise ValueError("动量窗口、候选数或样本长度不合要求")
+    score = p.pct_change(lookback, fill_method=None).shift(1)
+    if trend_ma:
+        score = score.where(p.shift() > p.rolling(trend_ma).mean().shift())
+    p = p.iloc[start:]
+    dates = sorted(_rebalance_dates(p.index, rebalance).union(p.index[:1]))
+    picks = score.loc[dates].rank(axis=1, method="first", ascending=False) <= top_k
+    targets = picks.div(picks.sum(axis=1).clip(lower=1), axis=0)
+    return simulate_targets(p, targets, name=name, strategy_type="momentum_rotation",
+                            fee_rate=fee_rate, risk_free_rate=risk_free_rate,
+                            cash_annual_rate=cash_annual_rate,
+                            extra=dict(lookback=lookback, top_k=top_k, rebalance=rebalance, trend_ma=trend_ma))
 
 
-def backtest_ma_trend(
-    price: pd.Series,
-    *,
-    name: str,
-    fast_window: int = 20,
-    slow_window: int = 60,
-    cash_annual_rate: float = 0.015,
-    fee_rate: float = 0.0005,
-    risk_free_rate: float = 0.02,
-) -> BacktestResult:
-    """双均线趋势择时回测（MA_fast > MA_slow 持有，否则空仓；严格 shift(1) 避免未来函数）。"""
-    clean = price.dropna()
-    if len(clean) <= slow_window + 2:
-        raise ValueError(f"{name}: 数据不足以计算 {slow_window} 日均线")
-
-    ma_fast = clean.rolling(fast_window, min_periods=fast_window).mean()
-    ma_slow = clean.rolling(slow_window, min_periods=slow_window).mean()
-    # 信号在 t-1 收盘产生，决定 t 日持仓状态
-    position = (ma_fast > ma_slow).astype(float).shift(1).fillna(0.0)
-    asset_ret = clean.pct_change().fillna(0.0)
-    daily_cash_ret = (1.0 + cash_annual_rate) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
-
-    start_idx = slow_window + 1
-    pos = position.iloc[start_idx:]
-    r_asset = asset_ret.iloc[start_idx:]
-    turnover_series = pos.diff().abs().fillna(pos.iloc[0])
-    fee_series = turnover_series * fee_rate
-
-    strat_ret = pos * r_asset + (1.0 - pos) * daily_cash_ret - fee_series
-    nav = (1.0 + strat_ret).cumprod()
-    nav = nav / nav.iloc[0]
-    dd = compute_drawdown_series(nav)
-    metrics = compute_return_metrics(nav, risk_free_rate=risk_free_rate)
-
-    return BacktestResult(
-        name=name,
-        strategy_type="ma_trend",
-        description=f"MA{fast_window}/MA{slow_window} 双均线趋势择时（单边费率 {fee_rate * 1e4:.1f} bps）",
-        nav=nav,
-        daily_returns=strat_ret,
-        drawdown=dd,
-        metrics=metrics,
-        total_turnover=float(turnover_series.sum()),
-        total_fees=float(fee_series.sum()),
-        extra={
-            "in_market_ratio": float(pos.mean()),
-            "fast_window": fast_window,
-            "slow_window": slow_window,
-        },
-    )
+def backtest_ma_trend(price: pd.Series, *, name: str, fast_window: int = 20,
+                      slow_window: int = 60, cash_annual_rate: float = .015,
+                      fee_rate: float = .0005, risk_free_rate: float = .02,
+                      start_idx: int = 0) -> BacktestResult:
+    p = price.dropna()
+    if not 0 < fast_window < slow_window:
+        raise ValueError("均线窗口无效")
+    signal = p.rolling(fast_window).mean() > p.rolling(slow_window).mean()
+    w = signal.shift(1).iloc[max(start_idx, slow_window):].astype(float)
+    return simulate_targets(p.loc[w.index].to_frame(), w.to_frame(), name=name, strategy_type="ma_trend",
+                            fee_rate=fee_rate, risk_free_rate=risk_free_rate,
+                            cash_annual_rate=cash_annual_rate,
+                            extra=dict(in_market_ratio=w.mean(), fast_window=fast_window, slow_window=slow_window))
 
 
-def backtest_risk_parity(
-    close_df: pd.DataFrame,
-    codes: list[str],
-    *,
-    name: str,
-    vol_window: int = 60,
-    rebalance: Literal["monthly", "quarterly"] = "quarterly",
-    fee_rate: float = 0.0005,
-    risk_free_rate: float = 0.02,
-) -> BacktestResult:
-    """倒波动率风险平价回测（严格使用 t-1 日滚动波动率决定 t 日权重，杜绝未来函数）。"""
-    valid = [c for c in codes if c in close_df.columns]
-    if len(valid) < 2:
-        raise ValueError(f"{name}: 至少需要 2 只有效标的")
-    sub = close_df[valid].dropna(how="any")
-    if len(sub) <= vol_window + 2:
-        raise ValueError(f"{name}: 共同交易日不足以计算 {vol_window} 日波动率")
-
-    rets = sub.pct_change().fillna(0.0)
-    rolling_vol = rets.rolling(vol_window, min_periods=vol_window).std().shift(1)
-    rebal_set = _rebalance_dates(sub.index, rebalance)
-
-    start = vol_window + 1
-    w = np.zeros(len(valid), dtype=float)
-    nav = 1.0
-    nav_list: list[float] = []
-    dates_used: list[pd.Timestamp] = []
-    total_turnover = 0.0
-    total_fees = 0.0
-    trade_logs: list[dict[str, Any]] = []
-
-    for i in range(start, len(sub)):
-        dt = sub.index[i]
-        if dt in rebal_set or i == start:
-            vols = rolling_vol.iloc[i].to_numpy(dtype=float)
-            inv_v = np.where(vols > 1e-8, 1.0 / vols, 0.0)
-            target_w = (
-                inv_v / inv_v.sum()
-                if inv_v.sum() > 0
-                else np.ones(len(valid), dtype=float) / len(valid)
-            )
-            turnover = float(np.abs(target_w - w).sum())
-            if turnover > 1e-6:
-                fee = turnover * fee_rate
-                nav *= 1.0 - fee
-                total_turnover += turnover
-                total_fees += fee
-                w = target_w
-                trade_logs.append(
-                    {
-                        "date": dt.strftime("%Y-%m-%d"),
-                        "weights": {c: round(float(wt), 4) for c, wt in zip(valid, w)},
-                        "turnover": round(turnover, 4),
-                        "fee": round(fee, 6),
-                    }
-                )
-
-        day_r = rets.iloc[i].to_numpy(dtype=float)
-        nav *= 1.0 + float(np.dot(w, day_r))
-        drifted = w * (1.0 + day_r)
-        if drifted.sum() > 0:
-            w = drifted / drifted.sum()
-        nav_list.append(nav)
-        dates_used.append(dt)
-
-    nav_series = pd.Series(nav_list, index=pd.DatetimeIndex(dates_used), name=name)
-    nav_series = nav_series / nav_series.iloc[0]
-    daily_returns = nav_series.pct_change().fillna(0.0)
-    dd = compute_drawdown_series(nav_series)
-    metrics = compute_return_metrics(nav_series, risk_free_rate=risk_free_rate)
-
-    return BacktestResult(
-        name=name,
-        strategy_type="risk_parity",
-        description=f"{vol_window} 日倒波动率风险平价（{rebalance} 再平衡，单边费率 {fee_rate * 1e4:.1f} bps）",
-        nav=nav_series,
-        daily_returns=daily_returns,
-        drawdown=dd,
-        metrics=metrics,
-        total_turnover=total_turnover,
-        total_fees=total_fees,
-        trades=pd.DataFrame(trade_logs),
-        extra={"codes": valid, "vol_window": vol_window, "rebalance": rebalance},
-    )
+def backtest_risk_parity(close_df: pd.DataFrame, codes: list[str], *, name: str,
+                         vol_window: int = 60, rebalance: str = "quarterly", fee_rate: float = .0005,
+                         risk_free_rate: float = .02, start_idx: int = 0) -> BacktestResult:
+    """保留原函数名。按波动率倒数配置，不求解协方差矩阵的等风险贡献。"""
+    if len(codes) < 2 or vol_window < 2:
+        raise ValueError("倒波动率策略至少需要两只标的和两期收益")
+    p = close_df[codes].dropna()
+    vol = p.pct_change(fill_method=None).rolling(vol_window).std().shift()
+    p = p.iloc[max(start_idx, vol_window + 1):]
+    inv = 1. / vol.loc[sorted(_rebalance_dates(p.index, rebalance).union(p.index[:1]))].clip(lower=1e-8)
+    return simulate_targets(p, inv.div(inv.sum(axis=1), axis=0), name=name,
+                            strategy_type="risk_parity", fee_rate=fee_rate, risk_free_rate=risk_free_rate,
+                            extra=dict(codes=codes, vol_window=vol_window, rebalance=rebalance))
 
 
 def backtest_hybrid_plan(
@@ -593,6 +318,8 @@ def backtest_hybrid_plan(
     risk_free_rate: float = 0.02,
 ) -> BacktestResult:
     """折中建仓策略回测：首日建 base_ratio 底仓，剩余资金按回调两档或时间兜底补齐，叠加季度再平衡与可选月定投。"""
+    if initial_capital <= 0 or monthly_dca < 0 or not 0 <= base_ratio <= 1 or not set(weights) <= set(close_df):
+        raise ValueError("本金、定投金额、底仓比例或标的无效")
     codes = [c for c in weights if c in close_df.columns and weights[c] > 0]
     if not codes:
         raise ValueError(f"{name}: 无有效标的列")
@@ -611,7 +338,6 @@ def backtest_hybrid_plan(
 
     rebal_q = _rebalance_dates(sub.index, "quarterly")
     rebal_m = _rebalance_dates(sub.index, "monthly")
-    daily_cash = (1.0 + cash_annual_rate) ** (1.0 / TRADING_DAYS_PER_YEAR) - 1.0
 
     cash = initial_capital
     holdings = np.zeros(len(codes), dtype=float)
@@ -622,8 +348,8 @@ def backtest_hybrid_plan(
     total_turnover = 0.0
     total_fees = 0.0
 
-    twr = 1.0
-    twr_vals = np.zeros(len(sub), dtype=float)
+    deposits = np.zeros(len(sub))
+    deposits[0] = initial_capital
     wealth_vals = np.zeros(len(sub), dtype=float)
 
     def _buy(amount: float) -> None:
@@ -638,13 +364,9 @@ def backtest_hybrid_plan(
         holdings += (amt - fee) * target_w
 
     for i, dt in enumerate(sub.index):
-        prev_total = cash + float(holdings.sum())
         if i > 0:
-            cash *= 1.0 + daily_cash
+            cash *= (1.0 + cash_annual_rate) ** ((dt - sub.index[i-1]).days/365.2425)
             holdings *= 1.0 + rets[i]
-            after_mkt = cash + float(holdings.sum())
-            if prev_total > 0:
-                twr *= after_mkt / prev_total
 
         if i == 0:
             _buy(cash * base_ratio)
@@ -658,6 +380,8 @@ def backtest_hybrid_plan(
                 dip2_done = True
 
         if monthly_dca > 0 and i > 0 and dt in rebal_m:
+            deposits[i] = monthly_dca
+            total_turnover += monthly_dca / initial_capital
             total_invested += monthly_dca
             cashflows.append((dt.date(), -monthly_dca))
             fee = monthly_dca * fee_rate
@@ -678,21 +402,19 @@ def backtest_hybrid_plan(
                 if to_amt / eq_tot > 0.005:
                     fee = to_amt * fee_rate
                     total_fees += fee
-                    total_turnover += to_amt / eq_tot
+                    total_turnover += to_amt / initial_capital
                     holdings = (eq_tot - fee) * target_w
-                    twr *= (cash + eq_tot - fee) / (cash + eq_tot)
 
-        twr_vals[i] = twr
         wealth_vals[i] = cash + float(holdings.sum())
 
     final_wealth = float(wealth_vals[-1])
     cashflows.append((sub.index[-1].date(), final_wealth))
     xirr = _compute_xirr(cashflows)
 
-    nav_s = pd.Series(twr_vals, index=sub.index, name=name)
-    daily_returns = nav_s.pct_change().fillna(0.0)
-    dd = compute_drawdown_series(nav_s)
-    metrics = compute_return_metrics(nav_s, risk_free_rate=risk_free_rate)
+    nav_s = flow_nav(pd.Series(wealth_vals, index=sub.index, name=name), pd.Series(deposits, index=sub.index))
+    daily_returns = nav_s / nav_s.shift(fill_value=1.) - 1
+    dd = compute_drawdown_series(nav_s, initial=1.)
+    metrics = compute_return_metrics(nav_s, initial=1., risk_free_rate=risk_free_rate)
     metrics["xirr"] = xirr
 
     return BacktestResult(
@@ -714,6 +436,13 @@ def backtest_hybrid_plan(
     )
 
 
+PLANS = {
+    "A 50纳指+50红利低波": {"513100.SH": .50, "512890.SH": .50},
+    "B 35纳指+35红利低波+30黄金": {"513100.SH": .35, "512890.SH": .35, "518880.SH": .30},
+    "C 35标普+35红利低波+30黄金": {"513500.SH": .35, "512890.SH": .35, "518880.SH": .30},
+}
+
+
 def run_default_backtests(
     dataset: MarketDataset,
     *,
@@ -724,156 +453,49 @@ def run_default_backtests(
     """运行全套宽基/红利/跨市场对比回测，返回 (结果字典, 策略汇总表, 定投汇总表)。"""
     from etf_analyzer.universe import CATEGORY_LABELS
 
-    close = dataset.close
-    if close.empty:
-        raise ValueError("行情数据为空，无法执行回测")
+    history = dataset.close.dropna()
+    if len(history) < 2:
+        raise ValueError("共同交易日不足")
+    domestic = [e.thscode for e in dataset.etfs if e.category in ("broad","dividend")]
+    broad = [e.thscode for e in dataset.etfs if e.category == "broad"]
+    dividend = [c for c in domestic if c not in broad]
+    start = 61 if len(history) >= 63 else 0
+    close = history.iloc[start:]
+    results = {}
+    kwargs = dict(fee_rate=fee_rate, risk_free_rate=risk_free_rate)
 
-    broad_codes = [
-        etf.thscode
-        for etf in dataset.etfs
-        if etf.category == "broad" and etf.thscode in close.columns
-    ]
-    dividend_codes = [
-        etf.thscode
-        for etf in dataset.etfs
-        if etf.category == "dividend" and etf.thscode in close.columns
-    ]
+    def add(result):
+        results[result.name] = result
 
-    results: dict[str, BacktestResult] = {}
+    def fixed(label, weights):
+        add(backtest_rebalanced_portfolio(close, weights, name=label, **kwargs))
 
-    # 1. 代表性单品买入持有
-    if "510300.SH" in close.columns:
-        results["沪深300ETF买入持有"] = backtest_buy_and_hold(
-            close["510300.SH"],
-            name="沪深300ETF买入持有",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-    if "512890.SH" in close.columns:
-        results["红利低波ETF买入持有"] = backtest_buy_and_hold(
-            close["512890.SH"],
-            name="红利低波ETF买入持有",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    # 2. 宽基等权 / 红利等权 / 杠铃再平衡 / 风险平价
-    if broad_codes:
-        results["宽基ETF等权(季度再平衡)"] = backtest_rebalanced_portfolio(
-            close,
-            {c: 1.0 for c in broad_codes},
-            name="宽基ETF等权(季度再平衡)",
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-    if dividend_codes:
-        results["红利ETF等权(季度再平衡)"] = backtest_rebalanced_portfolio(
-            close,
-            {c: 1.0 for c in dividend_codes},
-            name="红利ETF等权(季度再平衡)",
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-    if broad_codes and dividend_codes:
-        barbell_weights: dict[str, float] = {}
-        for c in broad_codes:
-            barbell_weights[c] = 0.5 / len(broad_codes)
-        for c in dividend_codes:
-            barbell_weights[c] = 0.5 / len(dividend_codes)
-        results["宽基50%+红利50%(季度再平衡)"] = backtest_rebalanced_portfolio(
-            close,
-            barbell_weights,
-            name="宽基50%+红利50%(季度再平衡)",
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    if "510300.SH" in close.columns and "512890.SH" in close.columns:
-        results["沪深300+红利低波(50/50季调)"] = backtest_rebalanced_portfolio(
-            close,
-            {"510300.SH": 0.5, "512890.SH": 0.5},
-            name="沪深300+红利低波(50/50季调)",
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    if "588000.SH" in close.columns and "512890.SH" in close.columns and len(close) > 70:
-        results["红利低波+科创50风险平价(60d季调)"] = backtest_risk_parity(
-            close,
-            ["512890.SH", "588000.SH"],
-            name="红利低波+科创50风险平价(60d季调)",
-            vol_window=60,
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    # 跨市场低相关组合（当数据集包含美股 QDII 与黄金时自动运行）
-    if {"513100.SH", "512890.SH", "518880.SH"}.issubset(close.columns) and len(close) > 70:
-        results["跨市场35纳指+35红利+30黄金(季调)"] = backtest_rebalanced_portfolio(
-            close,
-            {"513100.SH": 0.35, "512890.SH": 0.35, "518880.SH": 0.30},
-            name="跨市场35纳指+35红利+30黄金(季调)",
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-        results["跨市场风险平价:纳指+红利+黄金(60d季调)"] = backtest_risk_parity(
-            close,
-            ["513100.SH", "512890.SH", "518880.SH"],
-            name="跨市场风险平价:纳指+红利+黄金(60d季调)",
-            vol_window=60,
-            rebalance="quarterly",
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    # 3. 动量轮动（纯动量 & 动量+MA60风控）
-    if len(close.columns) >= 2 and len(close) > 70:
-        results["宽基-红利月度动量轮动(Top2)"] = backtest_momentum_rotation(
-            close,
-            name="宽基-红利月度动量轮动(Top2)",
-            lookback=20,
-            top_k=min(2, len(close.columns)),
-            rebalance="monthly",
-            trend_ma=None,
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-        results["宽基-红利动量轮动+MA60风控"] = backtest_momentum_rotation(
-            close,
-            name="宽基-红利动量轮动+MA60风控",
-            lookback=20,
-            top_k=min(2, len(close.columns)),
-            rebalance="monthly",
-            trend_ma=60,
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-
-    # 4. 双均线趋势择时对比（宽基代表 vs 红利代表）
-    if "510300.SH" in close.columns and len(close["510300.SH"].dropna()) > 70:
-        results["沪深300ETF双均线择时(20/60)"] = backtest_ma_trend(
-            close["510300.SH"],
-            name="沪深300ETF双均线择时(20/60)",
-            fast_window=20,
-            slow_window=60,
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
-    if "512890.SH" in close.columns and len(close["512890.SH"].dropna()) > 70:
-        results["红利低波ETF双均线择时(20/60)"] = backtest_ma_trend(
-            close["512890.SH"],
-            name="红利低波ETF双均线择时(20/60)",
-            fast_window=20,
-            slow_window=60,
-            fee_rate=fee_rate,
-            risk_free_rate=risk_free_rate,
-        )
+    for c, label in [("510300.SH","沪深300ETF"), ("512890.SH","红利低波ETF")]:
+        if c in close:
+            add(backtest_buy_and_hold(close[c], name=label+"买入持有", **kwargs))
+            if start:
+                add(backtest_ma_trend(history[c], name=label+"双均线择时(20/60)", start_idx=start, **kwargs))
+    for group, label in [(broad,"宽基"), (dividend,"红利")]:
+        if group:
+            fixed(label+"ETF等权(季度再平衡)", dict.fromkeys(group, 1.))
+    if broad and dividend:
+        fixed("宽基50%+红利50%(季度再平衡)",
+              dict.fromkeys(broad,.5/len(broad)) | dict.fromkeys(dividend,.5/len(dividend)))
+    if {"510300.SH","512890.SH"} <= set(close):
+        fixed("沪深300+红利低波(50/50季调)", {"510300.SH": .5, "512890.SH": .5})
+    if start and {"588000.SH","512890.SH"} <= set(close):
+        add(backtest_risk_parity(history, ["512890.SH","588000.SH"],
+                                 name="红利低波+科创50倒波动率(60d季调)", **kwargs))
+    for label, weights in PLANS.items():
+        if weights.keys() <= set(close.columns):
+            fixed(label, weights)
+            if start and label.startswith("B"):
+                add(backtest_risk_parity(history, list(weights), name="纳指+红利低波+黄金倒波动率(60d季调)", **kwargs))
+    if start and len(domestic) >= 2:
+        for ma, label in [(None,"宽基-红利月度动量轮动(Top2)"), (60,"宽基-红利动量轮动+MA60风控")]:
+            add(backtest_momentum_rotation(history[domestic], name=label, trend_ma=ma, start_idx=start, **kwargs))
+    if not results:
+        fixed("所选标的等权(季度再平衡)", dict.fromkeys(close.columns, 1.))
 
     # 汇总非 DCA 净值策略表
     summary_rows: list[dict[str, Any]] = []
@@ -902,8 +524,8 @@ def run_default_backtests(
     for etf in dataset.etfs:
         if etf.thscode not in close.columns:
             continue
-        series = close[etf.thscode].dropna()
-        if len(series) < 20:
+        series = dataset.close[etf.thscode].dropna()
+        if len(series) < 2:
             continue
         dca_res = backtest_dca(
             series,

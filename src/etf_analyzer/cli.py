@@ -14,6 +14,7 @@ from etf_analyzer.backtest import run_default_backtests
 from etf_analyzer.client import FreeMarketClient, MarketDataError
 from etf_analyzer.data import DataRepository, default_date_window
 from etf_analyzer.report import generate_report
+from etf_analyzer.returns import prepare_returns
 from etf_analyzer.universe import get_universe
 
 
@@ -21,7 +22,7 @@ def _parse_date_window(
     start: str | None, end: str | None, years: int
 ) -> tuple[date, date]:
     if start or end:
-        default_start, default_end = default_date_window(years=years)
+        default_start, default_end = default_date_window(years=years, today=date.fromisoformat(end) if end else None)
         s = date.fromisoformat(start) if start else default_start
         e = date.fromisoformat(end) if end else default_end
         return s, e
@@ -86,9 +87,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     repo = DataRepository(args.data_dir)
 
+    if args.fee_bps < 0 or args.fee_bps >= 5000 or args.dca_amount <= 0:
+        raise ValueError("请检查交易费率和定投金额")
+    if args.adjust != "qfq" or args.provider not in ("auto", "tx") or args.skip_dividends:
+        raise ValueError("回测需要 tx/qfq 和完整分红数据，其他口径可用 fetch 单独下载")
+    start_dt, end_dt = _parse_date_window(args.start, args.end, args.years)
+    if start_dt >= end_dt:
+        raise ValueError("起始日期必须早于结束日期")
     if args.refresh or not repo.has_cached_prices(etfs):
-        start_dt, end_dt = _parse_date_window(args.start, args.end, args.years)
-        client = FreeMarketClient(provider=args.provider, adjust=args.adjust)
+        client = FreeMarketClient(provider="tx", adjust=args.adjust)
         print(
             f"正在通过免费开源 AKShare ({args.provider}/{args.adjust or 'none'}) 拉取 {len(etfs)} 只 ETF 历史日线 "
             f"({start_dt.isoformat()} ~ {end_dt.isoformat()})..."
@@ -104,6 +111,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"使用本地缓存数据: {Path(args.data_dir).resolve()}")
         dataset = repo.load_cached(etfs)
 
+    if start_dt.isoformat() < dataset.start_date or end_dt.isoformat() > dataset.end_date:
+        raise ValueError(f"请求超出缓存范围 {dataset.start_date} 至 {dataset.end_date}，请指定日期或 --refresh")
+    dataset = prepare_returns(dataset, str(start_dt), str(end_dt))
     if dataset.close.empty:
         print("错误：未获取到任何有效历史行情数据。", file=sys.stderr)
         return 1
@@ -121,7 +131,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         bt_results,
         strategy_summary,
         dca_summary,
-        output_dir=args.output_dir,
+        output_dir=args.output_dir, fee_bps=args.fee_bps, dca_amount=args.dca_amount,
     )
     print(f"分析与回测完成！报告路径: {report_path.resolve()}")
     print("\n=== 类别等权概览 ===")

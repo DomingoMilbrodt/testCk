@@ -90,7 +90,7 @@ def test_metrics_known_series() -> None:
     nav.iloc[120] = nav.iloc[119] * 0.8
     m = compute_return_metrics(nav, risk_free_rate=0.02)
     assert m["total_return"] == pytest.approx(0.2, rel=1e-4)
-    assert m["cagr"] == pytest.approx(0.2, rel=1e-3)
+    assert m["cagr"] == pytest.approx(1.2 ** (365.2425 / (dates[-1] - dates[0]).days) - 1)
     assert m["max_drawdown"] == pytest.approx(-0.2, rel=1e-4)
     assert m["mdd_recovery_date"] is not None
 

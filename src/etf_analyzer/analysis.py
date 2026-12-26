@@ -27,12 +27,14 @@ class AnalysisBundle:
     dividend_summary: pd.DataFrame
 
 
-def compute_drawdown_series(nav: pd.Series) -> pd.Series:
+def compute_drawdown_series(nav: pd.Series, *, initial: float | None = None) -> pd.Series:
     """计算净值序列的动态回撤（非正值，例如 -0.15 表示回撤 15%）。"""
     clean = nav.dropna()
     if clean.empty:
         return pd.Series(dtype=float)
     running_max = clean.cummax()
+    if initial is not None:
+        running_max = running_max.clip(lower=initial)
     return clean / running_max - 1.0
 
 
@@ -40,6 +42,7 @@ def compute_return_metrics(
     nav: pd.Series,
     *,
     risk_free_rate: float = 0.02,
+    initial: float | None = None,
 ) -> dict[str, Any]:
     """计算净值序列的核心风险收益指标。"""
     clean = nav.dropna()
@@ -63,8 +66,9 @@ def compute_return_metrics(
 
     returns = clean.pct_change().dropna()
     n_periods = len(returns)
-    total_return = float(clean.iloc[-1] / clean.iloc[0] - 1.0)
-    years = n_periods / TRADING_DAYS_PER_YEAR
+    base = clean.iloc[0] if initial is None else initial
+    total_return = float(clean.iloc[-1] / base - 1.0)
+    years = (clean.index[-1] - clean.index[0]).days / 365.2425
     cagr = float((1.0 + total_return) ** (1.0 / years) - 1.0) if years > 0 and (1.0 + total_return) > 0 else np.nan
 
     daily_std = float(returns.std(ddof=1)) if n_periods > 1 else 0.0
@@ -86,12 +90,15 @@ def compute_return_metrics(
         else np.nan
     )
 
-    dd = compute_drawdown_series(clean)
+    dd = compute_drawdown_series(clean, initial=initial)
     max_dd = float(dd.min())
     trough_dt = dd.idxmin()
     peak_dt = clean.loc[:trough_dt].idxmax()
     after_trough = clean.loc[trough_dt:]
-    recovered = after_trough[after_trough >= clean.loc[peak_dt]]
+    peak = max(base, clean.loc[peak_dt])
+    if peak > clean.loc[peak_dt]:
+        peak_dt = clean.index[0]
+    recovered = after_trough[after_trough >= peak]
     recovery_dt = recovered.index[0] if not recovered.empty else None
 
     calmar = (
@@ -123,11 +130,11 @@ def build_equal_weight_index(close_df: pd.DataFrame) -> pd.Series:
     """按可用成分每日等权收益合成类别净值曲线（基准 1.0）。"""
     if close_df.empty:
         return pd.Series(dtype=float)
-    returns = close_df.pct_change(fill_method=None)
+    returns = close_df.dropna().pct_change(fill_method=None)
     ew_ret = returns.mean(axis=1, skipna=True).dropna()
     if ew_ret.empty:
         return pd.Series(dtype=float)
-    first_date = close_df.index[close_df.index < ew_ret.index[0]]
+    first_date = returns.index[returns.index < ew_ret.index[0]]
     nav = (1.0 + ew_ret).cumprod()
     if len(first_date) > 0:
         anchor = pd.Series([1.0], index=[first_date[-1]])
@@ -276,7 +283,7 @@ def analyze_universe(
     for label, series in category_nav.items():
         m = compute_return_metrics(series, risk_free_rate=risk_free_rate)
         cat_metric_rows.append({"basket": label, **m})
-    category_metrics = pd.DataFrame(cat_metric_rows)
+    category_metrics = pd.DataFrame(cat_metric_rows, columns=["basket", *compute_return_metrics(pd.Series(dtype=float))])
 
     # 分年度收益（同时包含个基与类别等权）
     nav_for_annual = dataset.close.copy()

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from etf_analyzer.analysis import compute_annual_returns, compute_return_metrics
 from etf_analyzer.backtest import backtest_rebalanced_portfolio
 from etf_analyzer.client import FreeMarketClient
+from etf_analyzer.returns import fetch_index
 from strategy_research import backtest_inv_vol_risk_parity
 
 FEE = 0.0005
@@ -31,9 +32,10 @@ def run_window(label: str, start_d: date, end_d: date) -> None:
     }
     close_map = {}
     for code in codes:
-        df, _ = client.get_etf_history(code, start_d, end_d)
+        df, _ = fetch_index(client, code, start_d, end_d)
         close_map[code] = df["close"]
-    close = pd.DataFrame(close_map).sort_index()
+    history = pd.DataFrame(close_map).sort_index().dropna()
+    close = history.iloc[61:]
 
     print(f"\n==================== {label} ({start_d} ~ {end_d}) ====================")
     # 1. 单品指标
@@ -74,20 +76,20 @@ def run_window(label: str, start_d: date, end_d: date) -> None:
         )
         combos[cname] = (res.nav, res.total_turnover)
 
-    # 风险平价
+    # 倒波动率
     for cname, clist in [
-        ("风险平价: 标普500 + 红利低波 (60d季调)", ["513500.SH", "512890.SH"]),
-        ("风险平价: 纳指100 + 红利低波 (60d季调)", ["513100.SH", "512890.SH"]),
-        ("风险平价: 纳指100 + 红利低波 + 黄金 (60d季调)", ["513100.SH", "512890.SH", "518880.SH"]),
-        ("风险平价: 标普500 + 红利低波 + 黄金 (60d季调)", ["513500.SH", "512890.SH", "518880.SH"]),
+        ("倒波动率: 标普500 + 红利低波 (60d季调)", ["513500.SH", "512890.SH"]),
+        ("倒波动率: 纳指100 + 红利低波 (60d季调)", ["513100.SH", "512890.SH"]),
+        ("倒波动率: 纳指100 + 红利低波 + 黄金 (60d季调)", ["513100.SH", "512890.SH", "518880.SH"]),
+        ("倒波动率: 标普500 + 红利低波 + 黄金 (60d季调)", ["513500.SH", "512890.SH", "518880.SH"]),
     ]:
-        combos[cname] = backtest_inv_vol_risk_parity(close, clist, vol_window=60, rebalance="quarterly")
+        combos[cname] = backtest_inv_vol_risk_parity(history, clist, vol_window=60, rebalance="quarterly")
 
     print("\n--- 跨市场组合对比（按夏普降序） ---")
     c_rows = []
     nav_map = {}
     for cname, (nav, to) in combos.items():
-        m = compute_return_metrics(nav, risk_free_rate=RF)
+        m = compute_return_metrics(nav, initial=1., risk_free_rate=RF)
         nav_map[cname] = nav
         c_rows.append(
             {
@@ -110,9 +112,9 @@ def run_window(label: str, start_d: date, end_d: date) -> None:
     keep = [
         "50%标普500 + 50%红利低波 (季调)",
         "50%纳指100 + 50%红利低波 (季调)",
-        "风险平价: 纳指100 + 红利低波 (60d季调)",
-        "风险平价: 纳指100 + 红利低波 + 黄金 (60d季调)",
-        "风险平价: 标普500 + 红利低波 + 黄金 (60d季调)",
+        "倒波动率: 纳指100 + 红利低波 (60d季调)",
+        "倒波动率: 纳指100 + 红利低波 + 黄金 (60d季调)",
+        "倒波动率: 标普500 + 红利低波 + 黄金 (60d季调)",
     ]
     print((ann[[k for k in keep if k in ann.columns]] * 100).round(2).T.to_string())
 

@@ -116,7 +116,7 @@ def _plot_category_nav(analysis: AnalysisBundle, out_path: Path) -> None:
         ax2.fill_between(dd.index, dd.values, 0, alpha=0.22, color=color, label=col)
         ax2.plot(dd.index, dd.values, linewidth=1.2, color=color)
 
-    ax1.set_title("A股宽基 ETF 等权 vs 红利 ETF 等权：累计净值与回撤对比（前复权）", fontsize=13, pad=10)
+    ax1.set_title("A股宽基 ETF 等权 vs 红利 ETF 等权：累计净值与回撤对比", fontsize=13, pad=10)
     ax1.set_ylabel("归一化净值 (起点=1.0)")
     ax1.grid(True, linestyle="--", alpha=0.35)
     ax1.legend(loc="upper left", frameon=True)
@@ -300,7 +300,7 @@ def _plot_strategy_backtest(
         s = res.nav.dropna()
         if s.empty:
             continue
-        norm = s / s.iloc[0]
+        norm = s
         color = ACCENT_COLORS[idx % len(ACCENT_COLORS)]
         ls = "--" if res.strategy_type == "ma_trend" else "-"
         ax1.plot(norm.index, norm.values, label=name, linewidth=1.8, linestyle=ls, color=color)
@@ -329,6 +329,8 @@ def generate_report(
     dca_summary: pd.DataFrame,
     *,
     output_dir: str | Path = "outputs",
+    fee_bps: float = 5.,
+    dca_amount: float = 1000.,
 ) -> Path:
     """导出 CSV 数据、渲染可视化图表并生成 Markdown 综合研究报告。"""
     out_root = Path(output_dir)
@@ -449,6 +451,7 @@ def generate_report(
 
     corr_s = analysis.correlation_summary
     adjust_label = {
+        "estimated_tr": "腾讯加法前复权还原 + 除息日现金再投估算，拆并份额沿用行情源处理。未核验官方全收益序列",
         "qfq": "前复权 (qfq，已包含历史分红除权调整)",
         "hfq": "后复权 (hfq)",
     }.get(dataset.adjust, "不复权")
@@ -468,7 +471,7 @@ def generate_report(
         "",
         "![宽基 vs 红利等权净值与回撤](charts/category_nav.png)",
         "",
-        "### 分自然年度收益率对比",
+        "### 分年度收益率对比（首尾年份可能不完整）",
         "",
         _df_to_markdown(ann_display),
         "",
@@ -494,7 +497,8 @@ def generate_report(
         "",
         "## 五、历史行情策略回测对比",
         "",
-        "所有策略均按 **t-1 日收盘数据生成 t 日信号**（严格无未来函数），并扣减单边 5 bps (0.05%) 交易成本（A股场内 ETF 免印花税）。",
+        "使用所选标的共同交易日。样本足够时留出 61 日预热，统一建仓日。信号最晚使用前一交易日数据，收盘成交，原持仓享有当日涨跌。",
+        f"费率为单边 {fee_bps:g} 基点，按成交比例估算，期末按市值计。允许零碎份额，未设最低佣金或溢价过滤。年化收益按实际天数计算，波动率按 252 日折算。动量仅含宽基和红利。",
         "",
         _df_to_markdown(strat_display),
         "",
@@ -502,12 +506,16 @@ def generate_report(
         "",
         "## 六、月度定投 (DCA) 回测对比",
         "",
-        "假设每月首个交易日定额投入 ¥1,000（扣减单边 5 bps 交易成本）：",
+        f"从样本首日开始，每月首个可用交易日投入 ¥{dca_amount:,.2f}，单边 {fee_bps:g} 基点。XIRR 按实际现金流计算，最大回撤基于剔除入金的时间加权净值。",
         "",
         _df_to_markdown(dca_display),
         "",
     ]
 
+    if not ann_cols:
+        report_lines = report_lines[:report_lines.index("## 一、类别整体对比：宽基 ETF vs 红利 ETF")] + report_lines[report_lines.index("## 二、标的池个体表现明细"):]
+    if len(analysis.correlation) < 2:
+        report_lines = [line for line in report_lines if "correlation_heatmap.png" not in line]
     report_path = out_root / "report.md"
     report_path.write_text("\n".join(report_lines), encoding="utf-8")
     return report_path

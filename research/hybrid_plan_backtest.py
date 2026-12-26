@@ -1,7 +1,7 @@
 """折中方案具体收益实测：
 存量资金（50%底仓先买跨市场组合 + 50%回调分两档补仓并设1年时间兜底）
 + 可选叠加每月工资现金流定投 + 季度再平衡。
-严格零未来函数，空仓等待按年化 2% 货币基金计息，单边交易成本 5 bps。
+前日信号，空仓等待按年化 2% 货币基金计息，单边交易成本 5 bps。
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ from etf_analyzer.analysis import (
     compute_drawdown_series,
     compute_return_metrics,
 )
-from etf_analyzer.backtest import _compute_xirr, _rebalance_dates
+from etf_analyzer.backtest import _compute_xirr, _rebalance_dates, flow_nav
 from etf_analyzer.client import FreeMarketClient
+from etf_analyzer.returns import fetch_index
 
 FEE = 0.0005
 RF = 0.02
@@ -37,7 +38,7 @@ def simulate_portfolio_plan(
     dip_levels: tuple[float, float] = (-0.08, -0.15),
     smart_monthly: bool = False,
 ) -> dict[str, object]:
-    """对多资产组合执行完整资金流与再平衡回测（零未来函数）。"""
+    """对多资产组合执行完整资金流与再平衡回测（前日信号）。"""
     codes = list(weights.keys())
     target_w = np.array([weights[c] for c in codes], dtype=float)
     target_w /= target_w.sum()
@@ -68,11 +69,8 @@ def simulate_portfolio_plan(
     dip2_reason = ""
     total_fees = 0.0
 
-    # 跟踪真实资金加权净值（用于计算波动率/夏普，剔除新增本金对单日收益率的失真）
-    twr_nav = np.zeros(len(sub), dtype=float)
-    wealth = np.zeros(len(sub), dtype=float)
-    invested_series = np.zeros(len(sub), dtype=float)
-    twr = 1.0
+    wealth = np.zeros(len(sub))
+    invested_series = np.zeros(len(sub))
 
     def _invest_cash(amount: float) -> None:
         nonlocal cash, holdings, total_fees
@@ -86,15 +84,9 @@ def simulate_portfolio_plan(
 
     for i in range(len(sub)):
         dt = sub.index[i]
-        prev_total = cash + float(holdings.sum())
-
-        # 1. 当日市场涨跌 + 现金货基计息（发生在任何当日新增现金流之前）
         if i > 0:
-            cash *= 1.0 + DAILY_CASH
+            cash *= (1+RF)**((dt-sub.index[i-1]).days/365.2425)
             holdings *= 1.0 + rets[i]
-            after_mkt = cash + float(holdings.sum())
-            if prev_total > 0:
-                twr *= after_mkt / prev_total
 
         # 2. 存量资金建仓逻辑
         if mode == "lump_sum":
@@ -152,9 +144,7 @@ def simulate_portfolio_plan(
                     fee = turnover_amt * FEE
                     total_fees += fee
                     holdings = (eq_total - fee) * target_w
-                    twr *= (cash + eq_total - fee) / (cash + eq_total)
 
-        twr_nav[i] = twr
         wealth[i] = cash + float(holdings.sum())
         invested_series[i] = total_invested
 
@@ -162,10 +152,10 @@ def simulate_portfolio_plan(
     cashflows.append((sub.index[-1].date(), final_wealth))
     xirr = _compute_xirr(cashflows) or 0.0
 
-    twr_s = pd.Series(twr_nav, index=sub.index)
-    wealth_mult = pd.Series(wealth / invested_series, index=sub.index)
-    m_twr = compute_return_metrics(twr_s, risk_free_rate=RF)
-    mdd_wealth = float(compute_drawdown_series(wealth_mult).min())
+    deposits = pd.Series(invested_series, index=sub.index).diff().fillna(initial_capital)
+    twr_s = flow_nav(pd.Series(wealth, index=sub.index), deposits)
+    m_twr = compute_return_metrics(twr_s, initial=1., risk_free_rate=RF)
+    mdd_wealth = float(m_twr["max_drawdown"])
 
     return {
         "final_wealth": final_wealth,
@@ -190,7 +180,7 @@ def main() -> None:
     codes = ["513100.SH", "513500.SH", "512890.SH", "518880.SH", "510300.SH"]
     close_map = {}
     for code in codes:
-        df, _ = client.get_etf_history(code, date(2019, 1, 18), date(2026, 12, 26))
+        df, _ = fetch_index(client, code, date(2019, 1, 18), date(2026, 12, 26))
         close_map[code] = df["close"]
     close = pd.DataFrame(close_map).dropna(how="any").sort_index()
     print(f"对齐完整数据区间: {close.index[0].date()} ~ {close.index[-1].date()} (共 {len(close)} 交易日)")
@@ -201,7 +191,7 @@ def main() -> None:
         "方案C: 35%标普 + 35%红利低波 + 30%黄金": {"513500.SH": 0.35, "512890.SH": 0.35, "518880.SH": 0.30},
     }
 
-    # --- 实验 1：近 5 年最严苛起点（2021-12-27，刚好买在 2022 全球大熊市山顶！）---
+    # --- 实验 1：近 5 年固定起点（2021-12-27，刚好买在 2022 全球大熊市山顶！）---
     idx_5y = int(close.index.searchsorted(pd.Timestamp("2021-12-27")))
     idx_end = len(close) - 1
 
@@ -232,7 +222,7 @@ def main() -> None:
 
     # --- 实验 2：存量10万元 + 每月工资定投 3,000 元（近 5 年 & 近 8 年真实落地场景）---
     for w_label, s_idx in [
-        ("近5年最差起点(2021-12-27~2026-12-25)", idx_5y),
+        ("近5年固定起点(2021-12-27~2026-12-25)", idx_5y),
         ("近8年完整周期(2019-01-18~2026-12-25)", 0),
     ]:
         print(f"\n================ 实验2：存量10万 + 每月定投3,000元 — {w_label} ================")
@@ -256,14 +246,14 @@ def main() -> None:
                     "总收益率%": round(r["total_roi"] * 100, 2),
                     "年化XIRR%": round(r["xirr"] * 100, 2),
                     "夏普": round(r["sharpe"], 2),
-                    "账户最大回撤%": round(r["wealth_mdd"] * 100, 2),
+                    "时间加权回撤%": round(r["wealth_mdd"] * 100, 2),
                 })
         print(pd.DataFrame(rows_full).to_string(index=False))
 
-    # --- 实验 3：滚动任意月份入场（持有 3 年，共 56 个起点），验证折中方案的普适稳定性 ---
+    # --- 实验 3：滚动任意月份入场（持有 3 年，共 56 个起点），重叠窗口仅供描述 ---
     hold_3y = 252 * 3
     entry_list = list(range(60, len(close) - hold_3y, 21))
-    print(f"\n================ 实验3：任意月份入场滚动3年持有（共 {len(entry_list)} 个起点，存量10万） ================")
+    print(f"\n================ 实验3：每21个交易日滚动持有756交易日，窗口重叠（共 {len(entry_list)} 个起点，存量10万） ================")
     rows_roll = []
     for pname, w in portfolios.items():
         base_xirrs = None

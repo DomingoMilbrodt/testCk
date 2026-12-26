@@ -13,8 +13,9 @@ import numpy as np
 import pandas as pd
 
 from etf_analyzer.analysis import compute_drawdown_series, compute_return_metrics
-from etf_analyzer.backtest import _compute_xirr
+from etf_analyzer.backtest import _compute_xirr, flow_nav
 from etf_analyzer.client import FreeMarketClient
+from etf_analyzer.returns import fetch_index
 
 FEE = 0.0005
 RF = 0.02
@@ -82,7 +83,7 @@ def backtest_quarterly_rebalance(
                 w = target_w.copy()
         navs.append(nav)
     nav_s = pd.Series(navs, index=sub.index)
-    m = compute_return_metrics(nav_s, risk_free_rate=RF)
+    m = compute_return_metrics(nav_s, initial=1., risk_free_rate=RF)
     return {
         "total_return": m["total_return"] * 100,
         "cagr": m["cagr"] * 100,
@@ -109,7 +110,7 @@ def backtest_quarterly_dca(
     holdings = np.zeros(len(codes), dtype=float)
     invested = 0.0
     cfs: list[tuple[date, float]] = []
-    mults = []
+    wealth, flows = [], []
 
     for i, dt in enumerate(sub.index):
         if i > 0:
@@ -125,13 +126,14 @@ def backtest_quarterly_dca(
             else:
                 holdings += net * target_w
         if invested > 0:
-            mults.append(float(holdings.sum()) / invested)
+            wealth.append(float(holdings.sum()))
+            flows.append(amount_per_q if dt in trig else 0.)
 
     final_v = float(holdings.sum())
     cfs.append((sub.index[-1].date(), final_v))
     xirr = (_compute_xirr(cfs) or 0.0) * 100
-    mult_s = pd.Series(mults)
-    mdd = float((mult_s / mult_s.cummax() - 1.0).min()) * 100
+    mult_s = flow_nav(pd.Series(wealth),pd.Series(flows))
+    mdd = float(compute_drawdown_series(mult_s,initial=1.).min()) * 100
     return {
         "periods": len(cfs) - 1,
         "invested": invested,
@@ -153,7 +155,7 @@ def main() -> None:
     }
     close_map = {}
     for c in codes:
-        df, _ = client.get_etf_history(c, date(2016, 12, 26), date(2026, 12, 26))
+        df, _ = fetch_index(client, c, date(2016, 12, 26), date(2026, 12, 26))
         close_map[c] = df["close"]
     close_10y = pd.DataFrame(close_map).sort_index()
     close_8y = close_10y.dropna(how="any")

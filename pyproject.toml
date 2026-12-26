@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "a-share-etf-lab"
-version = "0.2.0"
+version = "0.4.0"
 description = "A股宽基ETF与红利ETF历史行情获取、统计分析与策略回测框架（基于免费开源 AKShare 多数据源，无需 API Key）"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "akshare>=1.16.0",
-    "pandas>=2.1.0",
+    "pandas>=2.2.0",
     "numpy>=1.26.0",
     "matplotlib>=3.8.0",
 ]

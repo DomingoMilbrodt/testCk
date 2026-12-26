@@ -90,13 +90,21 @@ class DataRepository:
                 df, src = client.get_etf_history(etf.thscode, start_date, end_date)
                 bars[etf.thscode] = df
                 sources[etf.thscode] = src
-                df.to_csv(self._price_path(etf.thscode))
+
             except MarketDataError as exc:
-                sources[etf.thscode] = f"error: {exc}"
+                raise MarketDataError(f"{etf.thscode} 刷新失败，保留旧缓存") from exc
 
             if include_dividends:
                 dividends[etf.thscode] = client.get_etf_dividends(etf.thscode)
 
+        if any(item.get("error") for item in dividends.values()):
+            raise MarketDataError("分红数据查询失败，保留旧缓存")
+        if client.adjust and "sina" in sources.values():
+            raise MarketDataError("新浪兜底仅提供不复权行情，不能混入复权缓存")
+        for code, frame in bars.items():
+            frame.to_csv(self._price_path(code))
+        if not include_dividends:
+            self._dividends_path().write_text("{}", encoding="utf-8")
         if include_dividends:
             self._dividends_path().write_text(
                 json.dumps(dividends, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -148,6 +156,8 @@ class DataRepository:
         if self._manifest_path().exists():
             manifest = json.loads(self._manifest_path().read_text(encoding="utf-8"))
 
+        if not {e.thscode for e in etfs}.issubset(manifest.get("etfs", [])):
+            raise ValueError("缓存清单未覆盖所选标的，请用 --refresh 重新获取")
         return build_dataset(
             list(etfs),
             bars,
