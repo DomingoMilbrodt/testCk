@@ -6,7 +6,7 @@
 
 [专题研究 · 方案 B 用 A 股科技 ETF 替换纳指](research/tech/README.md)
 
-[固定止盈与再平衡](research/sell_rules/README.md) · [估值与溢价卖点](research/exits/README.md) · [离线溢价计算器](research/exits/premium.html) · [黄金卖点研究](research/gold/README.md) · [减仓资金放哪里](research/idle/README.md)
+[固定止盈与再平衡](research/sell_rules/README.md) · [估值与溢价卖点](research/exits/README.md) · [离线溢价计算器](research/exits/premium.html) · [黄金卖点研究](research/gold/README.md) · [减仓资金放哪里](research/idle/README.md) · [买点与分批加仓](research/entry/README.md)
 
 ## 复现仓库中的报告
 

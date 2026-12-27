@@ -58,7 +58,7 @@ def signals(assets='',high=.90,low=.70,delay=2,window=60,premium=None,remain=.5,
         N:np.minimum(np.where(na,.5,1),np.where(block,remain,1)),
         A:np.where(ai,.5,1)},index=dates)
 
-def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None):
+def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None,extra_targets=None):
     w0=weights[plan].copy()
     if params.get('switch'):w0.setdefault(A,0.)
     codes=list(w0)
@@ -88,6 +88,14 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
         if not scale.between(0,1).all():
             raise ValueError("黄金仓位倍数缺失或超出范围")
         goals[:,codes.index("518880")]*=scale.to_numpy()
+    if extra_targets is not None:
+        # 新增目标只能占用减仓腾出的权重，停买期间禁止调高纳指目标。
+        extra=extra_targets.loc[days,codes].to_numpy(dtype=float)
+        if not np.isfinite(extra).all() or (extra<0).any() or (extra[block,0]>0).any():
+            raise ValueError("加仓目标缺失、负值或违反纳指停买约束")
+        goals+=extra
+        if (goals.sum(axis=1)>1+1e-9).any():
+            raise ValueError("加仓超过可用目标权重")
     assert (goals.sum(axis=1)<=1+1e-9).all()
     changes=np.vstack([np.zeros(len(codes),bool),np.diff(goals,axis=0)!=0])
     months=~days.to_period('M').duplicated()
