@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>回撤加仓 · 资金来源和执行方式</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f4;color:#142f40;font:15px/1.65 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:980px;margin:26px auto;padding:0 18px}section{padding:18px 22px;border:1px solid #d6e3de;background:white;border-radius:12px;margin-top:15px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,4vw,32px)}h2{font-size:19px}p,footer{font-size:14px;color:#4a6471}
+.selects,.cards{display:grid;gap:12px;margin:15px 0;grid-template-columns:1fr 1fr 1fr}.cards{grid-template-columns:repeat(4,1fr)}
+select{display:block;width:100%;margin-top:5px;padding:10px;font:15px system-ui;color:inherit;background:white;border:1px solid #92aba8;border-radius:7px}
+article{background:#eff5f3;border-radius:7px;padding:12px}b{display:block;font-size:23px}table{border-collapse:collapse;width:100%;text-align:right;margin:10px 0}
+td,th{border-bottom:1px solid #e2e8e4;padding:6px}td:first-child,th:first-child{text-align:left}tr.chosen{background:#e2f2ed;font-weight:600}
+#note,#roll{color:#085c57;font-weight:600}.up{color:#007460}.down{color:#a34b13}footer{margin-top:16px}
+#segments{margin:12px 0}.barrow{display:grid;align-items:center;grid-template-columns:130px 1fr 95px;gap:8px;margin:6px 0;font-size:14px}
+.barrow>span:last-child{text-align:right}.track{position:relative;background:#eff3f3;height:16px}.track:after{content:'';position:absolute;left:50%;height:100%;background:#8da3ac;width:1px}.track i{position:absolute;height:100%}
+#shock{max-width:360px}section:last-of-type{border-top:3px solid #ad6926}
+@media(max-width:660px){main{padding:0 10px;margin:15px auto}section{padding:12px}.cards,.selects{grid-template-columns:1fr 1fr;gap:7px}.selects label:first-child{grid-column:1/-1}td,th{padding:5px 1px;font-size:12px}footer,p{font-size:13px}.barrow{font-size:12px;grid-template-columns:92px 1fr 75px}b{font-size:20px}}
+</style>
+<main>
+<h1>跌了再买，值得提前留现金吗？</h1>
+<p>2022.04.01 — 2026.12.25　·　起投 10 万元，次月起每月 3,000 元，合计投入 26.8 万元。</p>
+<section>
+<h2>历史回测</h2>
+<div class="selects">
+<label>资金来源<select id="src"><option>红利余款</option><option>固定</option><option>双信号</option></select></label>
+<label>加仓方法<select id="method"><option>立即</option><option>分档</option><option selected>分时</option><option>反弹</option></select></label>
+<label>额度<select id="budget"><option value="额度5%">5%</option><option value="基准" selected>10%</option><option value="额度15%">15%</option></select></label>
+</div>
+<p id="explain"></p>
+<div id="cards" class="cards" aria-live="polite"></div>
+<p id="note"></p>
+<table><thead><tr><th>方法</th><th>资金年化</th><th>最大回撤</th><th>较原组合（元）</th><th>笔数</th></tr></thead><tbody id="rows"></tbody></table>
+<p>原组合采用红利低波 35% 目标上限，超额留现金。各组按自己的净值回撤触发。资金年化为扣费后 XIRR。常投组在有余款时直接调高目标，无需等下跌。</p>
+</section>
+<section id="analysis">
+<h2>换个起点，收益差多少？</h2>
+<p>同一时间区间内，所选方法相对原组合的期末资产差额。各行投入期数不同。</p>
+<div id="segments"></div>
+<p id="roll"></p>
+<p>33 个两年窗口逐月重开，窗口高度重叠。此区只展示 10% 额度，其他额度仅比较全程结果。</p>
+</section>
+<section>
+<h2>模拟压力测试　·　独立于上方历史结果</h2>
+<p>以 2026 年 2 月 2 日同一账户为起点，红利余款最多用 10%，假设四只 ETF 随后 12 个交易日同步变动。</p>
+<select id="shock" aria-label="模拟价格路径"><option value="持续下跌">每天跌 2%，持续 12 天</option><option value="先跌后修复">每天跌 2% 共 6 天，再用 6 天涨回原价</option><option value="直接反弹">每天涨 1%，持续 12 天</option></select>
+<table><thead><tr><th>方法</th><th>期间收益</th><th>较不买（百分点）</th><th>买入额（元）</th></tr></thead><tbody id="cases"></tbody></table>
+<p>四只资产同步变化是人为压力假设。此处为 12 日累计收益，未做年化。</p>
+</section>
+<footer>达到回撤门槛的下一交易日执行，恢复前高后撤销额外目标。100 份一手，佣金万三最低 5 元，另计万二滑点，现金年息假设 2%。目标不保证成交。历史结果不代表未来。</footer>
+</main>
+<script>
+const d=/*DATA*/null;
+const el=id=>document.getElementById(id),pct=x=>(100*x).toFixed(2)+'%',money=x=>Math.round(x).toLocaleString('zh-CN'),signed=x=>(x>0?'+':'')+money(x),tone=x=>x>0?'up':x<0?'down':'';
+function update(){
+ const src=el('src').value,method=el('method').value,limit=el('budget').value;
+ const a=d.stress.filter(r=>r.来源===src&&r.情景===limit),b=a.find(r=>r.方式===method);
+ el('explain').textContent=({红利余款:'只用红利目标超出 35% 的部分，最多用所选额度。',固定:'把所选额度设为平时现金目标下限。',双信号:'两个风险信号触发时将现金目标提高到至少 20%，最多释放所选额度。'})[src]+({立即:'回撤达到 5% 后一次释放。',分档:'回撤到 5%、8%、10% 各释放三分之一。',分时:'回撤到 5% 后分三次释放，每次间隔 5 个交易日。',反弹:'回撤到 5% 后，等净值从本轮低点回升 2% 再释放。'})[method];
+ el('cards').innerHTML=[['资金年化',pct(b.XIRR)],['最大回撤',pct(b.最大回撤)],['平均现金',pct(b.实际现金均值)],['期末资产',money(b.期末资产)+' 元']].map(([k,x])=>'<article>'+k+'<b>'+x+'</b></article>').join('');
+ el('note').textContent='较同一资金来源不加仓 '+signed(b.相对同资金对照)+' 元，较原组合 '+signed(b.相对原组合)+' 元。';
+ el('rows').innerHTML=a.map(r=>'<tr class="'+(r===b?'chosen':'')+'"><td>'+r.方式+'</td><td>'+pct(r.XIRR)+'</td><td>'+pct(r.最大回撤)+'</td><td class="'+tone(r.相对原组合)+'">'+signed(r.相对原组合)+'</td><td>'+r.笔数+'</td></tr>').join('');
+ el('analysis').hidden=limit!=='基准';
+ const match=r=>r.来源===src&&r.方式===method;
+ const parts=[{区间:'全程',相对原组合:d.stress.find(r=>match(r)&&r.情景==='基准').相对原组合},...d.segments.filter(match)];
+ const max=Math.max(1,...parts.map(r=>Math.abs(r.相对原组合)));
+ el('segments').innerHTML=parts.map(r=>{const x=r.相对原组合,w=Math.abs(x)/max*50;return '<div class="barrow"><span>'+r.区间+'</span><div class="track"><i style="left:'+(x<0?50-w:50)+'%;width:'+w+'%;background:'+(x<0?'#b86129':'#188372')+'"></i></div><span>'+signed(x)+' 元</span></div>'}).join('');
+ const w=d.rolling.find(r=>match(r)&&r.对照来源==='红利余款');
+ el('roll').textContent='较原组合，年化领先 '+w.年化胜+' 次，持平 '+w.年化平+' 次，落后 '+w.年化负+' 次。最深回撤 '+pct(w.最深回撤)+'。';
+}
+function shock(){el('cases').innerHTML=d.synthetic.filter(r=>r.情景===el('shock').value).map(r=>'<tr><td>'+r.方式+'</td><td>'+pct(r.期间收益)+'</td><td class="'+tone(r.相比不买)+'">'+(100*r.相比不买).toFixed(2)+'</td><td>'+money(r.期间买入额)+'</td></tr>').join('')}
+for(const id of ['src','method','budget'])el(id).onchange=update;
+el('shock').onchange=shock;update();shock();
+</script></html>

@@ -56,7 +56,7 @@ def targets(mode, cap, share, fund, freq="M"):
 
 
 def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST, stop=None,
-             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None, target_path=None):
+             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None, target_path=None, daily_target=None):
     """从空仓开始。债券除息日记录应收，发放后才能用于交易。"""
     if not FIRST<=start<(stop or len(DATES))<=len(DATES) or size<=0 or cost<0 or rate<=-1:
         raise ValueError("起止日期、资金或费用无效")
@@ -87,8 +87,21 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
     cash_book = np.zeros((len(days),3))
     cash = fees = income = 0.
     pending, orders = {}, []
+    if daily_target is not None:
+        goal = goal.copy()
+        unit,previous_value = 1.,0.
     for i,dt in enumerate(days):
         k = start+i
+        if daily_target is not None:
+            # 只传递截至前一收盘的单位净值。回调不得改变缓存的目标路径。
+            goal[i],buy_limit,cash_floor = daily_target(k,unit,goal[i].copy())
+            if not 0<=cash_floor<=1 or buy_limit.shape!=(5,) or not (buy_limit>=0).all():
+                raise ValueError("买入预算无效")
+            if (not np.isfinite(goal[i]).all() or goal[i].min()<0 or goal[i].sum()>1+1e-10
+                    or (fund not in BONDS and goal[i,4]>0)):
+                raise ValueError("动态目标无效")
+            if i:
+                changes[i] = goal[i]!=goal[i-1]
         p = prices[k]
         cash = cash*growth[i]+flow[i]+pending.pop(dt,0.)
         prior_due = sum(pending.values())
@@ -123,11 +136,16 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
             for j in np.argsort(-gap):
                 if gap[j]<=0 or not buy[j] or (j==0 and BLOCK[k]):
                     continue
-                count = int(max(0.,min(gap[j],cash))/prior[j]//100)*100
+                available = cash
+                request = gap[j]
+                if daily_target is not None:
+                    available -= cash_floor*prior_value
+                    request = min(request,buy_limit[j]*prior_value)
+                count = int(max(0.,min(request,available))/prior[j]//100)*100
                 while count:
                     v = count*p[j]
                     fee = cost*dyn.study.charge(v)
-                    if cash>=v+fee:
+                    if available>=v+fee and (daily_target is None or v+fee<=buy_limit[j]*prior_value):
                         cash -= v+fee
                         fees += fee
                         units[j] += count
@@ -136,6 +154,10 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
                     count -= 100
         positions[i] = units*p
         cash_book[i] = cash,sum(pending.values()),flow[i]
+        if daily_target is not None:
+            value = positions[i].sum()+cash_book[i,0]+cash_book[i,1]
+            unit *= 1+(value-(previous_value+flow[i]))/(previous_value if i else flow[i])
+            previous_value = value
     assert positions.min()>=0 and cash_book.min()>=-1e-6
     wealth = positions.sum(axis=1)+cash_book[:,0]+cash_book[:,1]
     previous = np.r_[0.,wealth[:-1]]
