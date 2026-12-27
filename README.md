@@ -14,6 +14,8 @@
 
 [调仓频率与偏离门槛](research/rebalance/README.md) · [下载离线对比页](research/rebalance/compare.html)
 
+[动态现金仓位与纳指停买资金](research/cash/README.md) · [下载现金仓位试算页](research/cash/compare.html)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。

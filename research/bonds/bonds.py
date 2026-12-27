@@ -56,7 +56,7 @@ def targets(mode, cap, share, fund, freq="M"):
 
 
 def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST, stop=None,
-             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None):
+             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None, target_path=None):
     """从空仓开始。债券除息日记录应收，发放后才能用于交易。"""
     if not FIRST<=start<(stop or len(DATES))<=len(DATES) or size<=0 or cost<0 or rate<=-1:
         raise ValueError("起止日期、资金或费用无效")
@@ -66,7 +66,16 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
     if monthly and policy is not None:
         raise ValueError("额外月卖与自定义交易规则不可同时使用")
     freq = "M" if policy is None else policy.freq
-    goal = targets(mode,cap,share,fund,freq)[start:stop]
+    if target_path is None:
+        goal = targets(mode,cap,share,fund,freq)[start:stop]
+    else:
+        path = np.asarray(target_path,dtype=float)
+        if path.shape!=(len(DATES),5):
+            raise ValueError("目标路径必须与完整行情日期和品种对齐")
+        goal = path[start:stop]
+        if (not np.isfinite(goal).all() or (goal<0).any() or (goal.sum(axis=1)>1+1e-10).any()
+                or (fund not in BONDS and (goal[:,4]>0).any())):
+            raise ValueError("目标仓位或国债品种无效")
     changes = np.vstack([np.zeros(5,bool),np.diff(goal,axis=0)!=0])
     months = ~days.to_period("M").duplicated()
     quarters = ~days.to_period("Q").duplicated()

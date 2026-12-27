@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>现金仓位与纳指停买资金试算</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f5f0;color:#172f3c;font:15px/1.65 system-ui,sans-serif;margin:0;font-variant-numeric:tabular-nums}
+main{margin:26px auto;max-width:980px;padding:0 18px}section{padding:18px 22px;border:1px solid #dce3df;background:white;border-radius:12px;margin-top:16px}
+h1,h2,p{margin:0}h1{font-size:clamp(22px,4vw,32px)}h2{font-size:19px;margin-bottom:6px}p,small,footer{font-size:14px;color:#4c616a}
+.controls,.stats{display:grid;gap:14px;margin:14px 0;grid-template-columns:1fr 1fr}.stats{grid-template-columns:repeat(4,1fr)}
+select{display:block;width:100%;margin-top:4px;padding:9px;font:15px system-ui;color:inherit;background:#fff;border:1px solid #9eafac;border-radius:7px}
+article{background:#edf5f3;border-radius:8px;padding:11px 13px}b{display:block;color:#076959;font-size:23px}
+table{border-collapse:collapse;width:100%;text-align:right;margin:10px 0}td,th{border-bottom:1px solid #e2e8e4;padding:6px}
+td:first-child,th:first-child{text-align:left}#chart{width:100%;display:block}#note,#test{color:#074f50;font-weight:600}
+footer{margin:15px 0}#time{width:100%;accent-color:#096e65;margin:0}#cursor{text-align:center}
+@media(max-width:650px){main{padding:0 10px;margin:15px auto}section{padding:12px}.stats{grid-template-columns:1fr 1fr;gap:7px}.controls{grid-template-columns:1fr;gap:6px}td,th{padding:5px 2px;font-size:12px}small,p,footer{font-size:13px}}
+</style>
+<main>
+<h1>留多少现金，能减少多少回撤？</h1>
+<p>2022.04.01 — 2026.12.25　·　初始 10 万元，次月起每月追加 3,000 元，累计投入 26.8 万元</p>
+<section>
+<h2>现金目标与实际仓位</h2>
+<div class="controls">
+<label>额外现金规则<select id="rule"></select></label>
+<label>现金目标提高时<select id="speed"><option value="0">当月主动减仓</option><option value="1" selected>保留 5 个百分点卖出门槛</option></select></label>
+</div>
+<p id="desc"></p>
+<div class="stats" id="stats"></div>
+<p id="note" aria-live="polite"></p>
+<svg id="chart" viewBox="0 -16 850 208" role="img" aria-label="月末现金仓位与目标对比"></svg>
+<input type="range" id="time" min="0" value="56" max="56" aria-label="查看月末持仓">
+<p id="cursor"></p>
+<p>拖动滑块查看月份。蓝绿色柱为实际仓位，橙线为现金目标。原组合年化 19.95%，最大回撤 −8.66%，平均现金 5.35%。窗口相互重叠，胜出次数仅供描述。</p>
+</section>
+<section>
+<h2>纳指停买期间，减出的资金放哪里？</h2>
+<p>本表单独使用原组合，不叠加上方的现金规则。样本内只触发一次，从 2026 年 9 月 23 日持续到 12 月 25 日，共 62 个交易日。</p>
+<div class="controls"><label>现金年利率假设<select id="rate"><option>0%</option><option>1%</option><option selected>2%</option><option>3%</option></select></label>
+<label>期末国债 ETF 价格变动<select id="shock"><option>0%</option><option>-0.5%</option><option selected>-1%</option><option>-2%</option><option>1%</option></select></label></div>
+<table><thead><tr><th>用途</th><th>期间收益</th><th>比现金多（元）</th><th>冲击后差额（元）</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="test" aria-live="polite"></p><p>收益为整个组合在停买期间剔除入金后的涨跌。价格冲击仅对期末国债持仓重估，未扣清仓费用。红利低波已达目标上限，AI 只在估值减仓解除后才可增配。</p>
+</section>
+<footer>主组合按月计算风险平价，纳指溢价和 AI 估值信号优先。现金目标与原有现金比例取较高值。费用含佣金万三、每笔最低 5 元和万二滑点。数据为历史模拟，未连接实时行情。</footer>
+</main>
+<script>
+const d=/*DATA*/null;
+const el=id=>document.getElementById(id),pct=x=>(x*100).toFixed(2)+'%',num=x=>Math.round(x).toLocaleString('zh-CN');
+for (const r of d.cases.filter(x=>!x.slow))el('rule').add(new Option(r.name,r.name));
+el('rule').value='双信号20%';
+function render(){
+ const r=d.cases.find(x=>x.name===el('rule').value&&x.slow===Boolean(+el('speed').value));
+ const desc={'原组合':'没有额外现金门槛，保留限仓和单品减仓产生的现金。','固定':'每月应用固定现金门槛。','估值':'纳指或 AI 的估值分位触发高估状态时提高现金目标。','趋势':'三只股票 ETF 至少两只跌破 60 日均线时提高现金目标。','波动':'三只股票 ETF 等权组合的 20 日年化波动达到 20% 时触发，降至 15% 解除。','双信号':'估值、趋势、波动至少两项触发时，提高至所选门槛。','分档':'一个信号触发时使用一半门槛，两个及以上使用全部门槛。'};
+ el('desc').textContent=desc[r.name.replace(/[0-9%]/g,'')]+' 上方试算的闲置现金年利率为 2%。';
+ el('stats').innerHTML=[['资金年化',pct(r.irr)],['最大回撤',pct(r.dd)],['平均现金',pct(r.avg)],['期末资产',num(r.balance)+' 元']].map(([k,v])=>'<article>'+k+'<b>'+v+'</b></article>').join('');
+ el('note').textContent='共成交 '+r.count+' 笔。'+(r.name==='原组合'?'此方案用作滚动比较基准。':'与原组合相比，33 个两年窗口中有 '+r.win+' 个年化更高，'+r.risk+' 个回撤更浅。');
+ const index=+el('time').value, x=i=>55+i*14,y=v=>153-v*380;
+ el('chart').innerHTML=[0,.1,.2,.3,.4].map(v=>'<path stroke="#dbe5e6" d="M46 '+y(v)+'H848"/><text x="39" text-anchor="end" y="'+(y(v)+6)+'" font-size="16" fill="#596f78">'+Math.round(100*v)+'%</text>').join('')+
+ r.actual.map((v,i)=>'<rect x="'+(x(i)-5)+'" width="10" y="'+y(v)+'" height="'+(v*380)+'" fill="'+(i===index?'#102f47':'#23887d')+'"/>').join('')+
+ '<polyline fill="none" stroke="#d16b16" stroke-width="2.6" points="'+r.goal.map((v,i)=>x(i)+','+y(v)).join(' ')+'"/>'+
+ [0,12,24,36,48,56].map(i=>'<text fill="#506574" x="'+x(i)+'" y="181" font-size="17" text-anchor="'+(i===56?'end':'middle')+'">'+d.dates[i]+'</text>').join('');
+ el('cursor').textContent=d.dates[index]+'　目标 '+pct(r.goal[index])+'　实际 '+pct(r.actual[index]);
+}
+function routes(){
+ const rate=parseFloat(el('rate').value)/100, shock=parseFloat(el('shock').value)/100;
+ const list=d.premium.filter(r=>r.现金利率===rate),ten=list.find(r=>r.停买用途==='10年');
+ el('rows').innerHTML=list.map(r=>'<tr><td>'+r.停买用途+(r.停买用途.endsWith('年')?'国债':'')+'</td><td>'+pct(r.期间收益)+'</td><td>'+num(r.相对现金)+'</td><td>'+num(r.相对现金+r.期末国债市值*shock)+'</td></tr>').join('');
+ el('test').textContent='十年国债持仓市值 '+num(ten.期末国债市值)+' 元，价格下跌约 '+pct(ten.相对现金/ten.期末国债市值)+' 会抵消相对现金的优势。';
+}
+el('rule').onchange=el('speed').onchange=el('time').oninput=render;
+el('rate').onchange=el('shock').onchange=routes;
+render();routes();
+</script></html>
