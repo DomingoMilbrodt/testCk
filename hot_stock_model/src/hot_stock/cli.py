@@ -174,10 +174,40 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return _cmd_analyze(args)
 
 
+def _cmd_big_run_90d(args: argparse.Namespace) -> int:
+    from hot_stock.big_run_90d import collect_90d_anatomy, generate_90d_big_run_report
+
+    data_dir = Path(args.data_dir)
+    events_csv = data_dir / "double_zt_events.csv"
+    anatomy_csv = data_dir / "events_90d_anatomy.csv"
+    curves_json = data_dir / "big_run_90d_case_curves.json"
+
+    if not events_csv.exists():
+        print(f"未找到基础事件表 {events_csv}，请先运行 `hot-stock scan`。", file=sys.stderr)
+        return 1
+
+    if args.refresh or not anatomy_csv.exists() or not curves_json.exists():
+        anatomy_df = collect_90d_anatomy(
+            events_csv,
+            output_anatomy_csv=anatomy_csv,
+            case_trajectories_json=curves_json,
+            max_workers=args.workers,
+        )
+    else:
+        anatomy_df = pd.read_csv(anatomy_csv, dtype={"code": str})
+
+    curves = json.loads(curves_json.read_text(encoding="utf-8")) if curves_json.exists() else []
+    report_path = generate_90d_big_run_report(
+        anatomy_df, curves, output_dir=args.output_dir
+    )
+    print(f"90日大行情挖掘与买卖路径解剖完成！报告路径: {report_path.resolve()}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hot-stock",
-        description="A股热点股票走势模型（5日两板全市场采集、翻倍/多倍股统计与样本外预测建模）",
+        description="A股热点股票走势模型（5日两板全市场采集、90日大行情解剖与样本外预测建模）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -185,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("scan", "扫描全市场近3年“5日内2次涨停”事件并落盘缓存", _cmd_scan),
         ("analyze", "基于缓存事件执行统计分析、样本外建模并生成报告与图表", _cmd_analyze),
         ("run", "一键执行扫描（自动复用缓存）+ 分析 + 建模 + 出报告", _cmd_run),
+        ("big-run-90d", "挖掘后续90交易日大行情股票并解剖达峰前洗盘与见顶买卖规律", _cmd_big_run_90d),
     ]:
         p = sub.add_parser(cmd_name, help=help_text)
         p.add_argument("--years", type=int, default=3, help="扫描近 N 年（默认 3）")

@@ -194,3 +194,40 @@ def test_end_to_end_model_and_report_on_synthetic_events(tmp_path: Path) -> None
     ):
         p = tmp_path / "out" / "charts" / chart
         assert p.exists() and p.stat().st_size > 5_000
+
+
+def test_90d_anatomy_shakeout_and_peak_exit() -> None:
+    from hot_stock.big_run_90d import extract_90d_anatomy_for_event
+
+    dates = pd.bdate_range("2024-01-02", periods=140)
+    # 触发日 t=20 收盘 10.0；先深蹲洗盘到 D30 跌至 8.0 (-20%)，再拉升至 D60 见顶 24.0 (+140%)，随后回落至 15.0
+    closes = np.full(140, 10.0)
+    for k in range(1, 11):
+        closes[20 + k] = 10.0 - 0.2 * k  # 跌到 8.0 (-20%)
+    for k in range(11, 41):
+        closes[20 + k] = 8.0 + (16.0 * (k - 10) / 30.0)  # 涨到 24.0 (+140%)
+    for k in range(41, 120):
+        closes[20 + k] = max(14.0, 24.0 - 0.4 * (k - 40))
+
+    rows = [
+        [
+            d.strftime("%Y-%m-%d"),
+            f"{closes[i]:.2f}",
+            f"{closes[i]:.2f}",
+            f"{closes[i]*1.02:.2f}",
+            f"{closes[i]*0.98:.2f}",
+            "50000",
+            {},
+            "8.0",
+            "5000.0",
+        ]
+        for i, d in enumerate(dates)
+    ]
+    df = parse_kline_rows_to_dataframe(rows)
+    df_zt = detect_limit_ups(df, 0.10, ipo_cutoff_date="2025-01-01")
+    ana = extract_90d_anatomy_for_event(df_zt, 20, 0.10, horizon=90)
+    assert ana["is_2x_90d"] == 1
+    assert ana["days_to_peak_90d"] == 40
+    assert ana["pre_peak_min_ret"] < -0.15
+    assert ana["path_archetype_90d"].startswith("深蹲洗盘型")
+    assert ana["gain_break_ma10_after_peak"] > ana["close_ret_90d"]
