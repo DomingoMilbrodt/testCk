@@ -8,6 +8,8 @@
 
 [固定止盈与再平衡](research/sell_rules/README.md) · [估值与溢价卖点](research/exits/README.md) · [离线溢价计算器](research/exits/premium.html) · [黄金卖点研究](research/gold/README.md) · [减仓资金放哪里](research/idle/README.md) · [买点与分批加仓](research/entry/README.md) · [资产配比与回撤目标](research/weights/README.md) · [下载后离线筛选配比](research/weights/explore.html)
 
+[动态配置、黄金卖点与组合回撤控制](research/dynamic/README.md) · [查看月末实际持仓](research/dynamic/holdings.csv)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。

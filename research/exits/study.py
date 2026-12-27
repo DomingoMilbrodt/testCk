@@ -58,7 +58,8 @@ def signals(assets='',high=.90,low=.70,delay=2,window=60,premium=None,remain=.5,
         N:np.minimum(np.where(na,.5,1),np.where(block,remain,1)),
         A:np.where(ai,.5,1)},index=dates)
 
-def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None,extra_targets=None,allocation=None):
+def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None,extra_targets=None,allocation=None,
+        base_path=None,drawdown_rule=None,fee_fn=charge):
     w0=weights[plan].copy()
     if allocation is not None:
         if set(allocation)!=set(w0):
@@ -77,6 +78,13 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
     factors=s[[N,A]].to_numpy()
     block=s['纳指停买'].to_numpy()
     goals=np.tile(w,(len(days),1))
+    if base_path is not None:
+        if allocation is not None or params.get("switch") or limit is not None:
+            raise ValueError("动态配置不能同时使用固定配置或替换规则")
+        goals=base_path.loc[days,codes].to_numpy(dtype=float,copy=True)
+        if (goals.shape!=(len(days),len(codes)) or not np.isfinite(goals).all()
+                or (goals<0).any() or (goals.sum(axis=1)>1+1e-9).any()):
+            raise ValueError("动态权重必须非负、有限且合计不超过100%")
     goals[:,0]*=factors[:,0]
     if A in codes:
         goals[:,codes.index(A)]*=factors[:,1]
@@ -115,7 +123,17 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
     qty=np.zeros(len(w),int)
     logs=[]
     value=np.empty(len(days))
+    unit=high=1.
     for i,dt in enumerate(days):
+        if drawdown_rule is not None:
+            # 用上一交易日收盘后的账户净值决定当日风险仓位，新增资金不改变回撤。
+            scale=drawdown_rule(1-unit/high)
+            if not 0<=scale<=1:
+                raise ValueError("风险仓位倍数须在0和1之间")
+            goals[i]*=scale
+            if i:
+                changes[i]=goals[i]!=goals[i-1]
+                trade[i]=months[i] or changes[i].any()
         p=px[start+i]
         cash=cash*growth[i]+flows[i]
         # 上一日持仓估值含应收分红。到账时只改变可用现金，不重复计入资产。
@@ -131,7 +149,7 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
                 if not (quarters[i] or changes[i,j]):continue
                 units=int(max(-gap[j],0)/prior[j]//100)*100
                 if units:
-                    v=units*p[j];fee=charge(v)
+                    v=units*p[j];fee=fee_fn(v)
                     cash+=v-fee;qty[j]-=units;fees+=fee
                     logs.append((plan,label,dt,codes[j],-units,p[j],fee))
             if reserve is not None:
@@ -141,14 +159,14 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
                     if (months[i] or changes[i,j]) and not (j==0 and block[i]):
                         order = int(max(0,gap[j])/prior[j]//100)*100*prior[j]
                         if order:
-                            need += order + charge(order)
+                            need += order + fee_fn(order)
                 cash += reserve.release(need-cash, reduced)
             for j in np.argsort(-gap):
                 if not (months[i] or changes[i,j]) or (j==0 and block[i]):continue
                 units=int(max(0,min(cash,gap[j]))/prior[j]//100)*100
-                while units and units*p[j]+charge(units*p[j])>cash:units-=100
+                while units and units*p[j]+fee_fn(units*p[j])>cash:units-=100
                 if units:
-                    v=units*p[j];fee=charge(v)
+                    v=units*p[j];fee=fee_fn(v)
                     qty[j]+=units;cash-=v+fee;fees+=fee
                     logs.append((plan,label,dt,codes[j],units,p[j],fee))
             if reserve is not None:
@@ -157,6 +175,10 @@ def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_facto
         value[i]=cash+qty@p
         if reserve is not None:
             value[i] += reserve.close_day(cash)
+        if drawdown_rule is not None:
+            prior_value=value[i-1] if i else 0.
+            unit*=1+(value[i]-(prior_value+flows[i]))/(prior_value if i else flows[i])
+            high=max(high,unit)
     previous=np.r_[0,value[:-1]]
     nav=np.cumprod(1+(value-(previous+flows))/np.where(previous>0,previous,flows))
     dd=nav/np.maximum.accumulate(np.maximum(nav,1))-1
