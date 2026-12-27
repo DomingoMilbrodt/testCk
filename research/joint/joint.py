@@ -93,29 +93,35 @@ def load_inputs():
     return inp
 
 
-def accounts(inp, filtered, capital, monthly):
+def accounts(inp, filtered, capital, monthly, *, calendar=None):
     """为同一组入金配置共享 ETF 回放，股票按候选集分别独立成交。"""
     if capital <= 0 or monthly < 0:
         raise ValueError("本金须为正，月供不能为负")
+    sessions = D if calendar is None else pd.DatetimeIndex(calendar)
+    labels = sessions.strftime("%Y-%m-%d").tolist()
+    months = sessions.to_period("M").asi8
+    if calendar is not None and (not labels or labels!=inp.dates or sessions[0]<w.D[w.FIRST]):
+        raise ValueError("两组交易日不匹配或 ETF 历史不足")
+
     @lru_cache(128)
     def etf(i, z, share, cost):
-        start = w.D.get_loc(D[i])
-        age = w.D.to_period("M").asi8 - M[i]
+        start = w.D.get_loc(sessions[i])
+        age = w.D.to_period("M").asi8 - months[i]
         scale = np.array([.5,.75,1.])[age.clip(0,2)]
         rule = Ramp(start, scale)
         _, t, orders = w.b.simulate(
             "超额", .35, 0., "现金", start=start, stop=start+z-i, initial=capital*share,
             monthly_in=monthly*share, rate=0., cost=cost, policy=rule, daily_target=rule.daily,
             target_path=w.targets(w.CORE)*scale[:,None], detail=True)
-        if not t.index.equals(D[i:z]):
+        if not t.index.equals(sessions[i:z]):
             raise ValueError("ETF 日期偏移")
         return t.资产, t.资产-t.现金元, orders
 
     @lru_cache(256)
     def hot(i,z,share,n,cap,g,cost):
-        candidates = [t for t in filtered[g] if DAYS[i] <= t.entry_date <= DAYS[z-1]]
+        candidates = [t for t in filtered[g] if labels[i] <= t.entry_date <= labels[z-1]]
         _, account = bt.simulate_portfolio_curve(
-            candidates, inp.arrays, DAYS[i:z], initial_capital=capital*share,
+            candidates, inp.arrays, labels[i:z], initial_capital=capital*share,
             monthly_in=monthly*share, cash_annual_rate=0., max_positions=n,
             max_entry_weight=cap, cost_multiplier=cost, min_commission=5.)
         return account
@@ -123,7 +129,7 @@ def accounts(inp, filtered, capital, monthly):
     def replay(i,z,e,h,n=5,cap=.20,g="基准",cost=1):
         if e+h > 1+1e-10:
             raise ValueError("资金重复使用")
-        days = D[i:z]
+        days = sessions[i:z]
         flow = pd.Series(np.where(~days.to_period("M").duplicated(),monthly,0.),index=days)
         flow.iloc[0] = capital
         t = pd.DataFrame({"入金":flow,"累计本金":flow.cumsum()})
@@ -139,7 +145,7 @@ def accounts(inp, filtered, capital, monthly):
             t["个股市值"] = t.热点账户-a["cash"]
             t["最大单股"] = a["largest"]
             count = a["executed_trades"]
-            stale = sum(not x.exit_date and x.mark_date != DAYS[z-1] for x in a["fills"])
+            stale = sum(not x.exit_date and x.mark_date != labels[z-1] for x in a["fills"])
         else:
             t["热点账户"] = t["个股市值"] = t["最大单股"] = 0.
         t["资产"] = t.预留现金+t.ETF账户+t.热点账户

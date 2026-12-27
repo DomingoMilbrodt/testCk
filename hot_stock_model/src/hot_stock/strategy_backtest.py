@@ -1056,7 +1056,10 @@ class WaveInputs:
     index_close: pd.Series
 
 
-def load_wave_inputs(events_csv: Path, klines_gz_path: Path, hs300_csv_path: Path) -> WaveInputs:
+def load_wave_inputs(
+    events_csv: Path, klines_gz_path: Path, hs300_csv_path: Path, *,
+    start_date: str = "2024-01-02",
+) -> WaveInputs:
     """共用信号生成逻辑，保留所有候选，资金约束在账户中处理。"""
     events = pd.read_csv(events_csv, dtype={"code": str})
     klines = pd.read_csv(klines_gz_path)
@@ -1065,8 +1068,8 @@ def load_wave_inputs(events_csv: Path, klines_gz_path: Path, hs300_csv_path: Pat
     hs300["above_ma20"] = (hs300["close"] > hs300["ma20"]).astype(int)
     hs_by_date = hs300.set_index("date").to_dict("index")
 
-    trading_dates = [d for d in hs300["date"].astype(str).tolist() if d >= "2024-01-02"]
-    hs300_nav = hs300.loc[hs300["date"] >= "2024-01-02"].set_index("date")["close"]
+    trading_dates = [d for d in hs300["date"].astype(str).tolist() if d >= start_date]
+    hs300_nav = hs300.loc[hs300["date"] >= start_date].set_index("date")["close"]
     hs300_nav.index = pd.to_datetime(hs300_nav.index)
     hs300_rets = hs300_nav.pct_change().dropna()
     hs300_ann = {
