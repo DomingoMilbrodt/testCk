@@ -1,0 +1,64 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ETF 配比筛选 · B2</title>
+<style>
+*{box-sizing:border-box}body{max-width:1080px;margin:auto;padding:20px 14px 60px;background:#eef3f3;color:#153540;font:15px/1.65 system-ui,sans-serif}
+header,section{border-radius:16px;padding:clamp(16px,3vw,28px);margin-bottom:16px;background:white}
+header{background:#103642;color:#fff}header p{color:#cde9e6}h1,h2,p{margin:0 0 8px}h1{font-size:clamp(22px,4vw,32px)}h2{font-size:19px}
+label,article{display:block;padding:10px;background:#f1f7f6;border-radius:8px}label{font-size:14px}
+output{float:right;color:#00665d;font-weight:bold}input[type=range]{width:100%;accent-color:#00665d}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:9px;margin:12px 0}
+button{color:#0d605d;background:white;border:1px solid #a4bfbe;padding:8px 12px;border-radius:8px;cursor:pointer;line-height:1.3;margin:3px}
+b{display:block;color:#00695b;font-size:21px}small{font-size:13px;color:#48616a}
+.scroll{overflow-x:auto}table{width:100%;text-align:right;font-size:14px;white-space:nowrap;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:8px 10px;border-bottom:1px solid #e2e8e9}
+tbody tr:first-child{background:#e3f6ee;font-weight:600}svg{width:100%;min-width:570px}svg text{font:13px system-ui;fill:#405d68}
+.warn{color:#963f26}#note{font-weight:600}#stress{accent-color:#087469}
+</style>
+<header><p>ETF 配比研究　/　2022.04.01 — 2026.12.25</p><h1>降低回撤，需要留多少现金？</h1>
+<p>初始 10 万元，每月追加 3000 元，累计投入 26.8 万元。1,845 组常规目标权重，沿用 B2 的三条减仓规则。</p></header>
+<section><h2>筛选历史组合</h2>
+<button onclick="preset(25,false)">查看全部</button><button onclick="preset(10,false)">回撤 10% 以内</button><button onclick="preset(8,false)">回撤 8% 以内</button><button onclick="preset(8,true)">四种情景均在 8% 以内</button>
+<div class="grid">
+<label>回撤上限<output id="lossV"></output><input id="loss" type="range" min="5" max="25" step=".5" value="10"></label>
+<label>现金至少<output id="cashV"></output><input id="cash" type="range" min="0" max="40" step="5" value="0"></label>
+<label>纳指至多<output id="nasV"></output><input id="nas" type="range" min="10" max="50" step="5" value="50"></label>
+<label>AI 至多<output id="aiV"></output><input id="ai" type="range" min="0" max="20" step="5" value="20"></label></div>
+<label><input type="checkbox" id="stress"> 四种情景都要达标，按最低资金年化排序（回撤上限最多 10%）</label>
+<div id="stats" class="grid" aria-live="polite"></div><p id="note"></p>
+<div class="scroll"><svg id="plot" viewBox="0 0 900 345" role="img" aria-label="历史最大回撤与资金年化分布"></svg></div>
+<small>横轴为最大回撤的绝对值，越靠左回撤越浅。纵轴为资金年化。浅灰为参考组，绿色为达标组，橙色为排序第一。鼠标停在圆点上可看权重，顺序为纳指、AI、红利、黄金、现金。</small></section>
+<section><h2>排名前 10 的组合</h2><div class="scroll"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div>
+<p><small>权重为常规目标百分比。主情景为年化 2% 现金、季度再平衡加风险减仓。期末资产按主情景市价计算。四种情景为现金 0% 或 2%，各自开启或关闭三条减仓规则。最低年化与最深回撤可来自不同情景。</small></p>
+<p class="warn">这是全区间事后筛选，未使用未来行情交易，但配置排名利用了完整历史。历史回撤不构成未来损失上限。</p>
+<small>纳指 513100，人工智能 159819，红利低波 512890，黄金 518880。纳指溢价为滞后净值估算。完整假设与前后分段结果见同目录 README.md。计算在本地完成。</small></section>
+<script>
+const data=/*ROWS*/[], el=id=>document.getElementById(id), val=id=>+el(id).value, pct=x=>x.toFixed(2)+'%';
+function preset(limit,stress){
+ el("stress").checked=stress;el('loss').max=stress?10:25;el("loss").value=limit;
+ el("cash").value=0;el("nas").value=50;el("ai").value=20;render()
+}
+function render(){
+ const s=el("stress").checked;
+ el("loss").max=s?10:25;
+ if(s&&val("loss")>10) el("loss").value=10;
+ for(const id of ['loss','nas','ai','cash']) el(id+'V').textContent=val(id)+'%';
+ const ret=s?9:5,dd=s?8:6,limit=val("loss");
+ const all=data.filter(r=>r[dd]!==null);
+ const fits=r=>r[dd]<=limit && r[0]<=val('nas') && r[1]<=val('ai') && r[4]>=val('cash');
+ const best=all.filter(fits).sort((a,b)=>b[ret]-a[ret]||b[5]-a[5]), t=best[0];
+ const summary=[['达标组合',best.length+' 组'],[s?'第一名最低年化':'第一名资金年化',t?pct(t[ret]):'—'],[s?'第一名最深回撤':'第一名最大回撤',t?'−'+pct(t[dd]):'—'],['达标所需最少现金',t?Math.min(...best.map(r=>r[4]))+'%':'—']];
+ el("stats").innerHTML=summary.map(([k,v])=>'<article>'+k+'<b>'+v+'</b></article>').join('');
+ el("note").textContent=t?'第一名　'+['纳指','AI','红利','黄金','现金'].map((x,i)=>x+' '+t[i]+'%').join('　'):'没有符合条件的组合。可放宽限制。';
+ el("head").innerHTML='<tr>'+['纳指','AI','红利','黄金','现金',s?'最低年化':'资金年化',s?'最深回撤':'最大回撤','主情景期末（元）'].map(x=>'<th>'+x+'</th>').join('')+'</tr>';
+ el('rows').innerHTML=best.slice(0,10).map(r=>'<tr>'+[...r.slice(0,5).map(x=>x+'%'),pct(r[ret]),'−'+pct(r[dd]),r[7].toLocaleString('zh-CN')].map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('');
+ const xmax=Math.max(12,Math.ceil(Math.max(...all.map(r=>r[dd]))/2)*2);
+ const x=v=>54+820*(v-4)/(xmax-4),y=v=>302-(v-4)*16;
+ let svg='';
+ for(let i=4;i<=20;i+=4) svg+='<path stroke="#e1eded" d="M54 '+y(i)+'h820"/><text x="8" y="'+(y(i)+4)+'">'+i+'%</text>';
+ for(let i=4;i<=xmax;i+=2) svg+='<text text-anchor="middle" x="'+x(i)+'" y="329">'+i+'%</text>';
+ if(limit<=xmax)svg+='<path stroke="#287e74" stroke-dasharray="4 5" d="M'+x(limit)+' 35v267"/>';
+ svg+='<text x="54" y="19">'+(s?'最低资金年化':'资金年化')+'</text>';
+ function point(r,color,radius){return '<circle fill="'+color+'" fill-opacity=".75" cx="'+x(r[dd])+'" cy="'+y(r[ret])+'" r="'+radius+'"><title>'+r.slice(0,5).join('/')+' · 年化 '+pct(r[ret])+' · 回撤 '+pct(r[dd])+'</title></circle>'}
+ el('plot').innerHTML=svg+all.filter(r=>!fits(r)).map(r=>point(r,'#cbd7db',2.5)).join('')+best.map(r=>point(r,'#008a75',3)).join('')+(t?point(t,'#df6328',6):'');
+}
+document.querySelectorAll('input').forEach(x=>x.addEventListener('input',render));render();
+</script></html>

@@ -58,8 +58,15 @@ def signals(assets='',high=.90,low=.70,delay=2,window=60,premium=None,remain=.5,
         N:np.minimum(np.where(na,.5,1),np.where(block,remain,1)),
         A:np.where(ai,.5,1)},index=dates)
 
-def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None,extra_targets=None):
+def run(plan,label,params,start=61,stop=None,rate=.02,details=False,*,gold_factor=None,reserve=None,extra_targets=None,allocation=None):
     w0=weights[plan].copy()
+    if allocation is not None:
+        if set(allocation)!=set(w0):
+            raise ValueError("配置必须包含方案中的全部品种")
+        w0={code:float(allocation[code]) for code in w0}
+        if (not all(np.isfinite(x) and x>=0 for x in w0.values())
+                or not 0<sum(w0.values())<=1+1e-9):
+            raise ValueError("权重必须非负、有限，合计大于零且不超过100%")
     if params.get('switch'):w0.setdefault(A,0.)
     codes=list(w0)
     px=data[codes].to_numpy()
