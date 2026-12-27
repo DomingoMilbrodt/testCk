@@ -120,3 +120,26 @@ def test_old_snapshots_require_bound_on_unobserved_trading_days():
         _temporal_split(df,"label",250,"2024-01-02")
     train, test = _temporal_split(df,"label",250,"2024-01-02","2024-12-31")
     assert list(train.index)==[0] and list(test.index)==[2]
+
+
+def test_monthly_cash_does_not_create_return():
+    days = ["2025-01-31", "2025-02-05", "2025-02-06", "2025-03-03"]
+    nav, m = bt.simulate_portfolio_curve([], {}, days, initial_capital=100.,
+                                          monthly_in=40., cash_annual_rate=0.)
+    assert m["cash"] == [100., 140., 140., 180.]
+    assert nav.eq(1).all()
+
+
+def test_entry_cap_includes_minimum_commission_and_marks_gross():
+    a = bt._prepare_stock_arrays(bars(), .1)
+    # 预算 2003 元，200 股在万八费率下够买，补最低佣金后只能买 100 股。
+    t = replace(trade(a), order_limit=10.)
+    _, m = bt.simulate_portfolio_curve([t], {"a": a}, list(a["dates"]),
+                                        max_positions=2, initial_capital=20030.,
+                                        min_commission=5., cash_annual_rate=0.,
+                                        max_entry_weight=.10)
+    f, = m["fills"]
+    assert f.shares == 100
+    assert f.allocation == pytest.approx(1000 / (1-bt.BUY_COST) + 4.7)
+    assert m["largest"][1] == pytest.approx(1000)
+    assert m["account"].iloc[-1] == pytest.approx(20030-f.allocation+1000*(1-bt.SELL_COST)-4.7)

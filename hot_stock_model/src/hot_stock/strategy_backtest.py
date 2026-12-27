@@ -204,6 +204,7 @@ def _prepare_stock_arrays(df: pd.DataFrame, limit_ratio: float) -> dict[str, Any
         "ratio": limit_ratio,
         "reference": pre_c,
         "limit_up": limit_up_px,
+        "limit_down": limit_dn_px,
         "ao": ao,
         "ah": ah,
         "al": al,
@@ -536,13 +537,28 @@ def simulate_portfolio_curve(
     cash_annual_rate: float = 0.015,
     preserve_order: bool = False,
     cost_multiplier: float = 1.,
+    max_entry_weight: float = 1.,
+    monthly_in: float = 0.,
+    min_commission: float = 0.,
 ) -> tuple[pd.Series, dict[str, Any]]:
     """按严格时间顺序执行模拟账户日频盯市模拟（精确支持分批止盈现金回流与空仓货基计息）。"""
     if len(trading_dates) == 0 or max_positions < 1 or initial_capital <= 0:
         raise ValueError("需要交易日、正数持仓上限和本金")
+    if not 0 < max_entry_weight <= 1 or min_commission < 0 or monthly_in < 0:
+        raise ValueError("单股权重、月供或最低佣金无效")
     buy, sell = BUY_COST * cost_multiplier, SELL_COST * cost_multiplier
     if not (0 <= buy < 1 and 0 <= sell < 1):
         raise ValueError("交易费率无效")
+    def top_up(v):
+        # 原费率已含万三佣金，仅补足不足最低佣金的部分。
+        return max(0., min_commission - v * .0003) * cost_multiplier
+
+    def debit(v):
+        return v / (1 - buy) + top_up(v)
+
+    def proceeds(v):
+        return v * (1 - sell) - top_up(v)
+
     ordered = trades if preserve_order else sorted(trades, key=lambda t: (t.rank_score, t.code))
     by_date: dict[str, list[TradeRecord]] = {}
     for tr in ordered:
@@ -552,12 +568,16 @@ def simulate_portfolio_curve(
     active: dict[str, TradeRecord] = {}
     values: dict[str, float] = {}
     fills, orders, wealth, balances = [], [], [], []
+    deposits, largest = [], []
     for i, dt in enumerate(trading_dates):
+        deposit = monthly_in if i and dt[:7] != trading_dates[i-1][:7] else 0.
+        deposits.append(deposit)
         if i:
-            cash *= interest
+            cash = cash * interest + deposit
         # 预挂单阶段只使用昨日已有现金和空位。卖单与买单同时参加竞价。
         slots = max_positions - len(active)
-        reserved = min(cash / slots, (cash + sum(values.values())) / max_positions) if slots else 0.
+        equity = cash + sum(values.values())
+        reserved = min(cash / slots, equity / max_positions, equity * max_entry_weight) if slots else 0.
         planned = []
         seen = set(active)
         for tr in by_date.get(dt, []):
@@ -576,6 +596,8 @@ def simulate_portfolio_curve(
             qty = int(reserved * (1 - buy) / limit)
             if tr.board != "star":
                 qty = qty // 100 * 100
+            while qty > 0 and debit(qty * limit) > reserved + 1e-8:
+                qty -= 1 if tr.board == "star" else 100
             if qty < (200 if tr.board == "star" else 100):
                 continue
             planned.append((tr, qty, limit, j))
@@ -602,17 +624,18 @@ def simulate_portfolio_curve(
                                status=reason or "成交", budget=reserved))
             if reason:
                 continue
-            cost = qty * arr["raw_open"][j] / (1 - buy)
+            gross = qty * arr["raw_open"][j]
+            cost = debit(gross)
             cash -= cost
             pos = replace(tr, shares=qty, allocation=cost)
             # 模拟半仓时按入场股数取整。小于两笔最低数量的持仓在首次止盈时一次卖完。
             if tr.exit_date:
-                pos.net_return = (1 - buy) * (1 - sell) * tr.exit_price / tr.entry_price - 1
+                pos.net_return = proceeds(gross * tr.exit_price / tr.entry_price) / cost - 1
             if pos.partial_exit_date:
                 half = qty // 2 if tr.board == "star" else qty // 200 * 100
                 frac = half / qty if half >= (200 if tr.board == "star" else 100) else 1.
                 j1 = arr["date_to_idx"][tr.partial_exit_date]
-                first_ratio = (1 - buy) * (1 - sell) * arr["ao"][j1] / tr.entry_price
+                first_ratio = proceeds(gross * frac * arr["ao"][j1] / tr.entry_price) / cost
                 if frac == 1.:
                     pos = replace(pos, exit_date=tr.partial_exit_date, exit_price=arr["ao"][j1],
                                   hold_days=j1-j, net_return=first_ratio-1, exit_reason="不足分批，全部止盈",
@@ -620,10 +643,10 @@ def simulate_portfolio_curve(
                                   peak_return=arr["ah"][j:j1].max()/tr.entry_price-1)
                 else:
                     pos.partial_exit_frac = frac
-                    pos.partial_realized_ratio = frac * first_ratio
+                    pos.partial_realized_ratio = first_ratio
                     if tr.exit_date:
-                        final_ratio = (1 - buy) * (1 - sell) * tr.exit_price / tr.entry_price
-                        pos.net_return = pos.partial_realized_ratio + (1-frac) * final_ratio - 1
+                        final_ratio = proceeds(gross * (1-frac) * tr.exit_price / tr.entry_price) / cost
+                        pos.net_return = pos.partial_realized_ratio + final_ratio - 1
             active[tr.symbol] = pos
             fills.append(pos)
 
@@ -633,11 +656,14 @@ def simulate_portfolio_curve(
             if idx is None:
                 continue  # 停牌期间保留上一有效估值，记录其实际日期
             rem = 1 - pos.partial_exit_frac if pos.partial_exit_date and dt >= pos.partial_exit_date else 1.
-            values[sym] = pos.allocation * (1 - buy) * rem * arr["ac"][idx] / pos.entry_price
+            start_idx = arr["date_to_idx"][pos.entry_date]
+            basis = pos.shares * arr["raw_open"][start_idx]
+            values[sym] = basis * rem * arr["ac"][idx] / pos.entry_price
             pos.mark_date = dt
         if cash < -1e-5 or len(active) > max_positions:
             raise ArithmeticError("账户透支或超出持仓数")
-        wealth.append((cash + sum(values.values())) / initial_capital)
+        wealth.append(cash + sum(values.values()))
+        largest.append(max(values.values(), default=0.))
         balances.append(cash)
     # 截断回放时不能把未来成交日期、价格或峰值写入明细。
     for sym, pos in active.items():
@@ -652,7 +678,8 @@ def simulate_portfolio_curve(
         if pos.partial_exit_date and pos.partial_exit_date > trading_dates[-1]:
             pos.partial_exit_date = None
             pos.partial_exit_frac = pos.partial_realized_ratio = 0.
-    nav = pd.Series(wealth, index=pd.to_datetime(trading_dates))
+    account = pd.Series(wealth, index=pd.to_datetime(trading_dates))
+    nav = (account / (account.shift(1, fill_value=initial_capital) + deposits)).cumprod()
     rets = nav / nav.shift(1, fill_value=1.) - 1
     years = max((nav.index[-1] - nav.index[0]).days, 1) / 365.25
     tot_ret = float(nav.iloc[-1] - 1)
@@ -661,6 +688,7 @@ def simulate_portfolio_curve(
     sharpe = (rets.mean() * 252 - 0.02) / vol if vol > 1e-9 else 0.
     mdd = float((nav / nav.cummax().clip(lower=1.) - 1).min())
     return nav, {
+        "account": account, "largest": largest,
         "executed_trades": len(fills), "fills": fills, "orders": orders, "cash": balances,
         "total_return": tot_ret, "cagr": cagr, "ann_vol": vol, "sharpe": sharpe,
         "max_drawdown": mdd, "calmar": cagr / abs(mdd) if mdd < 0 else np.nan,
@@ -1014,21 +1042,22 @@ def _plot_consecutive(stress: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
-def run_wave2_backtest_suite(
-    events_csv: Path,
-    klines_gz_path: Path,
-    hs300_csv_path: Path,
-    *,
-    output_dir: str | Path = "outputs",
-    max_positions: int = 5,
-    hard_stop: float = -0.12,
-) -> Path:
-    """加载本地缓存数据，执行全套递进买法/卖法消融/跨周期检验并输出报告与高清图表。"""
-    out_root = Path(output_dir)
-    charts_dir = out_root / "charts"
-    charts_dir.mkdir(parents=True, exist_ok=True)
-    configure_chinese_font()
+@dataclass
+class WaveInputs:
+    dates: list[str]
+    arrays: dict[str, dict[str, Any]]
+    events: pd.DataFrame
+    valid_events: list
+    breadth: dict[str, int]
+    benchmark: pd.Series
+    yearly: dict[int, float]
+    candidates: Callable[..., list[TradeRecord]]
+    sessions: list[str]
+    index_close: pd.Series
 
+
+def load_wave_inputs(events_csv: Path, klines_gz_path: Path, hs300_csv_path: Path) -> WaveInputs:
+    """共用信号生成逻辑，保留所有候选，资金约束在账户中处理。"""
     events = pd.read_csv(events_csv, dtype={"code": str})
     klines = pd.read_csv(klines_gz_path)
     hs300 = pd.read_csv(hs300_csv_path).sort_values("date").reset_index(drop=True)
@@ -1079,7 +1108,7 @@ def run_wave2_backtest_suite(
             sd = str(arr["dates"][s_u])
             close_breadth[sd] = close_breadth.get(sd, 0) + 1
 
-    def _run_strategy(
+    def candidates(
         name: str,
         sig_fn: SignalFn,
         exit_mode: str,
@@ -1087,11 +1116,10 @@ def run_wave2_backtest_suite(
         use_hs_ma20: bool = False,
         min_breadth: int = 0,
         gap_cap: float | None = 0.03,
-        sl: float = hard_stop,
+        sl: float = -.12,
         take_profit: float = .30,
         consecutive: bool = False,
-        compute_rnd: bool = True,
-    ) -> tuple[list[TradeRecord], pd.Series, dict[str, Any], float | None]:
+    ) -> list[TradeRecord]:
         trades: list[TradeRecord] = []
         for ev, arr, t in ev_items:
             if consecutive and ev["gap_days"] != 1:
@@ -1155,6 +1183,35 @@ def run_wave2_backtest_suite(
                 )
             )
 
+        return trades
+
+    return WaveInputs(trading_dates, stock_arrays, events, ev_items, close_breadth,
+                      hs300_nav, hs300_ann, candidates, sessions, hs300.set_index("date")["close"])
+
+
+def run_wave2_backtest_suite(
+    events_csv: Path,
+    klines_gz_path: Path,
+    hs300_csv_path: Path,
+    *,
+    output_dir: str | Path = "outputs",
+    max_positions: int = 5,
+    hard_stop: float = -0.12,
+) -> Path:
+    """加载本地缓存数据，执行全套递进买法/卖法消融/跨周期检验并输出报告与高清图表。"""
+    out_root = Path(output_dir)
+    charts_dir = out_root / "charts"
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    configure_chinese_font()
+
+    inputs = load_wave_inputs(events_csv, klines_gz_path, hs300_csv_path)
+    trading_dates, stock_arrays = inputs.dates, inputs.arrays
+    events, ev_items, close_breadth = inputs.events, inputs.valid_events, inputs.breadth
+    hs300_nav, hs300_ann = inputs.benchmark, inputs.yearly
+
+    def _run_strategy(*, compute_rnd=True, **spec):
+        spec.setdefault("sl", hard_stop)
+        trades = inputs.candidates(**spec)
         nav, pm = simulate_portfolio_curve(
             trades, stock_arrays, trading_dates, max_positions=max_positions
         )

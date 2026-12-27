@@ -56,9 +56,10 @@ def targets(mode, cap, share, fund, freq="M"):
 
 
 def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST, stop=None,
-             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None, target_path=None, daily_target=None):
+             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None, target_path=None, daily_target=None,
+             initial=100000., monthly_in=3000.):
     """从空仓开始。债券除息日记录应收，发放后才能用于交易。"""
-    if not FIRST<=start<(stop or len(DATES))<=len(DATES) or size<=0 or cost<0 or rate<=-1:
+    if not FIRST<=start<(stop or len(DATES))<=len(DATES) or initial<=0 or monthly_in<0 or size<=0 or cost<0 or rate<=-1:
         raise ValueError("起止日期、资金或费用无效")
     days = DATES[start:stop]
     code = BONDS.get(fund,"511010")  # 纯现金组国债目标恒为零
@@ -79,8 +80,8 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
     changes = np.vstack([np.zeros(5,bool),np.diff(goal,axis=0)!=0])
     months = ~days.to_period("M").duplicated()
     quarters = ~days.to_period("Q").duplicated()
-    flow = np.where(months,3000.,0.)*size
-    flow[0] = 100000*size
+    flow = np.where(months,monthly_in,0.)*size
+    flow[0] = initial*size
     growth = (1+rate)**(np.diff(days.values,prepend=days.values[0])/np.timedelta64(1,"D")/365.2425)
     units = np.zeros(5,dtype=int)
     positions = np.empty_like(goal)
