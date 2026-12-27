@@ -204,10 +204,44 @@ def _cmd_big_run_90d(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    from hot_stock.strategy_backtest import (
+        cache_triggered_klines,
+        run_wave2_backtest_suite,
+    )
+
+    data_dir = Path(args.data_dir)
+    events_csv = data_dir / "double_zt_events.csv"
+    klines_gz = data_dir / "triggered_klines.csv.gz"
+    hs300_csv = data_dir / "hs300_benchmark.csv"
+
+    if not events_csv.exists():
+        print(f"未找到基础事件表 {events_csv}，请先运行 `hot-stock scan`。", file=sys.stderr)
+        return 1
+
+    if args.refresh or not klines_gz.exists() or not hs300_csv.exists():
+        cache_triggered_klines(
+            events_csv,
+            klines_gz_path=klines_gz,
+            hs300_csv_path=hs300_csv,
+            max_workers=args.workers,
+        )
+
+    report_path = run_wave2_backtest_suite(
+        events_csv,
+        klines_gz,
+        hs300_csv,
+        output_dir=args.output_dir,
+        max_positions=args.max_positions,
+    )
+    print(f"二波低吸+两段止盈实盘级回测完成！报告路径: {report_path.resolve()}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hot-stock",
-        description="A股热点股票走势模型（5日两板全市场采集、90日大行情解剖与样本外预测建模）",
+        description="A股热点股票走势模型（5日两板全市场采集、90日大行情解剖与二波买卖策略回测）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -216,14 +250,16 @@ def build_parser() -> argparse.ArgumentParser:
         ("analyze", "基于缓存事件执行统计分析、样本外建模并生成报告与图表", _cmd_analyze),
         ("run", "一键执行扫描（自动复用缓存）+ 分析 + 建模 + 出报告", _cmd_run),
         ("big-run-90d", "挖掘后续90交易日大行情股票并解剖达峰前洗盘与见顶买卖规律", _cmd_big_run_90d),
+        ("backtest", "回测二波低吸/回踩转强买法 + 两段式/分批止盈卖法及真实账户资金曲线", _cmd_backtest),
     ]:
         p = sub.add_parser(cmd_name, help=help_text)
         p.add_argument("--years", type=int, default=3, help="扫描近 N 年（默认 3）")
         p.add_argument("--cooldown", type=int, default=60, help="同股去重冷却交易日数（默认 60）")
         p.add_argument("--workers", type=int, default=24, help="并发拉取线程数（默认 24）")
+        p.add_argument("--max-positions", type=int, default=5, help="组合最大并发持仓只数（默认 5）")
         p.add_argument("--data-dir", default="data", help="数据缓存目录")
         p.add_argument("--output-dir", default="outputs", help="报告与图表输出目录")
-        p.add_argument("--refresh", action="store_true", help="强制重新扫描全市场")
+        p.add_argument("--refresh", action="store_true", help="强制重新拉取数据")
         p.add_argument("--limit-stocks", type=int, default=None, help="调试用：仅扫描前 N 只股票")
         p.set_defaults(func=handler)
 

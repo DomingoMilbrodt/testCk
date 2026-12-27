@@ -231,3 +231,114 @@ def test_90d_anatomy_shakeout_and_peak_exit() -> None:
     assert ana["pre_peak_min_ret"] < -0.15
     assert ana["path_archetype_90d"].startswith("深蹲洗盘型")
     assert ana["gain_break_ma10_after_peak"] > ana["close_ret_90d"]
+
+
+def test_wave2_t1_partial_exit_and_portfolio_mtm() -> None:
+    from hot_stock.strategy_backtest import (
+        TradeRecord,
+        _prepare_stock_arrays,
+        signal_ma10_shrink_lowbuy,
+        simulate_exit_from_entry,
+        simulate_portfolio_curve,
+    )
+
+    dates = pd.bdate_range("2024-01-02", periods=120)
+    # 构造：t=25 触发（收盘 10.0）-> D26~D30 温和缩量回踩 MA10（收盘 9.95 守住 MA10/MA20）
+    # -> D31 开盘低吸买入 -> 一路拉升至 D60 (18.5，+85%) -> 随后回落触发分批/两段止盈
+    opens = np.full(120, 10.0)
+    closes = np.full(120, 10.0)
+    lows = np.full(120, 9.90)
+    highs = np.full(120, 10.10)
+    vols = np.full(120, 100_000.0)
+
+    # 触发期放大成交量
+    vols[21:26] = 300_000.0
+    closes[24] = 10.5
+    closes[25] = 11.2
+    highs[25] = 11.2
+    # D26~D29 缩量回踩 MA10 (约 10.1~10.2) 且平静收小K
+    for k in range(26, 30):
+        closes[k] = 10.35 - 0.08 * (k - 25)
+        opens[k] = closes[k] + 0.04
+        lows[k] = closes[k] - 0.15
+        highs[k] = opens[k] + 0.06
+        vols[k] = 110_000.0  # <= 0.60 * 300_000
+    # D30 起开启二波拉升至 D60 (19.0)，随后回落破 MA5/MA10
+    for k in range(30, 61):
+        opens[k] = 10.10 + 0.30 * (k - 30)
+        closes[k] = opens[k] + 0.15
+        lows[k] = opens[k] - 0.05
+        highs[k] = closes[k] + 0.10
+        vols[k] = 180_000.0
+    for k in range(61, 120):
+        opens[k] = max(11.0, 19.0 - 0.55 * (k - 60))
+        closes[k] = opens[k] - 0.12
+        lows[k] = closes[k] - 0.10
+        highs[k] = opens[k] + 0.05
+
+    rows = [
+        [
+            d.strftime("%Y-%m-%d"),
+            f"{opens[i]:.2f}",
+            f"{closes[i]:.2f}",
+            f"{highs[i]:.2f}",
+            f"{lows[i]:.2f}",
+            f"{vols[i]:.0f}",
+            {},
+            "5.0",
+            "5000.0",
+        ]
+        for i, d in enumerate(dates)
+    ]
+    df = parse_kline_rows_to_dataframe(rows)
+    arr = _prepare_stock_arrays(df, 0.10)
+    ev = pd.Series({"turnover_t": 12.0, "est_float_cap_yi_t": 45.0, "ret_pre_60d": 0.10})
+    sig_idx = signal_ma10_shrink_lowbuy(arr, 25, ev, structural_filter=True)
+    assert sig_idx is not None and 27 <= sig_idx <= 29
+    entry_idx = sig_idx + 1
+
+    res_part = simulate_exit_from_entry(arr, entry_idx, exit_mode="partial_tp30_runner", hard_stop=-0.12)
+    res_two = simulate_exit_from_entry(arr, entry_idx, exit_mode="two_stage", hard_stop=-0.12)
+    res_tp30 = simulate_exit_from_entry(arr, entry_idx, exit_mode="fixed_tp30", hard_stop=-0.12)
+    assert res_part is not None and res_two is not None and res_tp30 is not None
+    # 分批止盈应先锁住 50% (+30%) 再靠剩半仓吃到 >45% 综合净收益
+    assert res_part["partial_exit_date"] is not None
+    assert res_part["partial_exit_frac"] == pytest.approx(0.50)
+    assert res_part["net_return"] > res_tp30["net_return"]
+    assert res_two["net_return"] > 0.55
+
+    # 验证组合盯市在分批卖出后精确回流现金且净值单调无跳变错误
+    tr = TradeRecord(
+        strategy="test",
+        symbol="sh600001",
+        code="600001",
+        name="测试股",
+        board="main",
+        trigger_date=str(arr["dates"][25]),
+        gap_days=2,
+        signal_date=str(arr["dates"][sig_idx]),
+        entry_date=str(arr["dates"][entry_idx]),
+        exit_date=str(arr["dates"][res_part["exit_idx"]]),
+        entry_price=float(arr["ao"][entry_idx]),
+        exit_price=res_part["eff_exit_price"],
+        net_return=res_part["net_return"],
+        peak_return=res_part["peak_return"],
+        hold_days=int(res_part["exit_idx"] - entry_idx),
+        exit_reason=res_part["exit_reason"],
+        trigger_year=2024,
+        entry_year=2024,
+        partial_exit_date=res_part["partial_exit_date"],
+        partial_exit_frac=res_part["partial_exit_frac"],
+        partial_realized_ratio=res_part["partial_realized_ratio"],
+    )
+    nav, metrics = simulate_portfolio_curve(
+        [tr],
+        {"sh600001": arr},
+        [str(d) for d in arr["dates"]],
+        max_positions=5,
+        cash_annual_rate=0.0,
+    )
+    # 投入 1/5 仓位，结束净值应精确等于 1 + 0.2 * net_return
+    assert metrics["executed_trades"] == 1
+    assert nav.iloc[-1] == pytest.approx(1.0 + 0.2 * res_part["net_return"], rel=1e-4)
+

@@ -25,6 +25,9 @@ hot-stock analyze
 # 挖掘后续 90 交易日大行情股票（>=50% / 翻倍 / 3倍 / 5倍）并解剖达峰前洗盘与见顶买卖规律
 hot-stock big-run-90d
 
+# 运行“二波缩量低吸 + 大盘/情绪共振 + 分批/两段止盈”实盘级回测（自动复用离线缓存日线）
+hot-stock backtest --max-positions 5
+
 # 运行单元测试
 pytest
 ```
@@ -35,16 +38,17 @@ pytest
 hot_stock_model/
 ├── pyproject.toml
 ├── src/hot_stock/
-│   ├── client.py        # 免费零Key腾讯并发扫描客户端与乘法复权计算
-│   ├── detector.py      # 严格涨停识别与“5日两板”事件提取（覆盖间隔1~4日）
-│   ├── features.py      # 触发时点零未来函数特征工程与后续走势标签
-│   ├── model.py         # 队列分层统计、单因子拆解与时间切分样本外ML模型
-│   ├── big_run_90d.py   # 90交易日大行情股票名单、洗盘起爆原型与见顶买卖解剖
-│   ├── report.py        # 高清中文图表渲染与 Markdown 报告生成
-│   └── cli.py           # hot-stock 命令行入口
-├── tests/               # 涨停判定、除权复权、去重、90日路径解剖及端到端测试
-├── data/                # 全市场“5日两板”事件数据集及 90日路径解剖明细
-└── outputs/             # 综合报告 (report.md / report_90d_big_runs.md)、大牛名单 CSV 与高清图表
+│   ├── client.py            # 免费零Key腾讯并发扫描客户端与乘法复权计算
+│   ├── detector.py          # 严格涨停识别与“5日两板”事件提取（覆盖间隔1~4日）
+│   ├── features.py          # 触发时点零未来函数特征工程与后续走势标签
+│   ├── model.py             # 队列分层统计、单因子拆解与时间切分样本外ML模型
+│   ├── big_run_90d.py       # 90交易日大行情股票名单、洗盘起爆原型与见顶买卖解剖
+│   ├── strategy_backtest.py # 二波缩量低吸+大盘情绪共振+分批止盈实盘级回测引擎
+│   ├── report.py            # 高清中文图表渲染与 Markdown 报告生成
+│   └── cli.py               # hot-stock 命令行入口
+├── tests/                   # 涨停判定、除权复权、去重、90日解剖与二波回测盯市单元测试
+├── data/                    # 全市场事件数据集、90日路径解剖明细及压缩回测窗口日线缓存
+└── outputs/                 # 综合报告 (report.md / report_90d_big_runs.md / report_wave2_backtest.md)、CSV 与高清图表
 ```
 
 > **风险提示**：本项目仅供历史数据量化统计与走势建模研究，不构成任何投资建议。
