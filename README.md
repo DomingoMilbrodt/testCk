@@ -20,7 +20,7 @@
 
 [27 组参数逐季验证与风险压力测试](research/validation/README.md) · [参数与季度收益图](research/validation/stability.png)
 
-[热点股二波交易复核](hot_stock_model/README.md) · [热点股仓位、退潮过滤与 ETF 联合回测](research/joint/README.md)
+[热点股二波交易复核](hot_stock_model/README.md) · [热点股仓位、退潮过滤与 ETF 联合回测](research/joint/README.md) · [卖点与收益集中度](research/hot_risk/README.md)
 
 ## 复现仓库中的报告
 

@@ -1,6 +1,6 @@
 # 热点股二波回测
 
-[交易与卖点对照](outputs/report_wave2_backtest.md) · [模型复核](outputs/report.md) · [连板逐窗结果](outputs/wave2_stress.csv) · [复核说明](REVIEW.md) · [持股数量、退潮与 ETF 联合回测](../research/joint/README.md)
+[交易与卖点对照](outputs/report_wave2_backtest.md) · [模型复核](outputs/report.md) · [连板逐窗结果](outputs/wave2_stress.csv) · [复核说明](REVIEW.md) · [持股数量、退潮与 ETF 联合回测](../research/joint/README.md) · [卖点与收益集中度](../research/hot_risk/README.md)
 
 先读交易报告中的成交与回撤，再看个股形态统计。原始事件使用扫描当时可获取的证券及状态，无法完整还原每个历史交易日的股票池。二波账户仅使用规则选股，机器学习模型单独评估。历史结果不能保证未来表现。
 

@@ -84,27 +84,19 @@ class Ramp(w.Trading):
         return goal, np.full(5, np.inf), 1-self.scale[k]
 
 
-def run(out, capital, monthly):
-    if capital <= 0 or monthly < 0:
-        raise ValueError("本金须为正，月供不能为负")
-    out.mkdir(parents=True, exist_ok=True)
+def load_inputs():
     data = HOT / "data"
     inp = bt.load_wave_inputs(data/"double_zt_events.csv", data/"triggered_klines.csv.gz",
                               data/"hs300_benchmark.csv")
     if inp.dates != DAYS:
         raise ValueError("交易日不一致，请先核对两组缓存")
-    gate = weather(inp)
-    pool = inp.candidates("连续二板", bt.signal_ma10_shrink_lowbuy, "fixed_tp30",
-                          use_hs_ma20=True, min_breadth=4, sl=-.10, take_profit=.25, consecutive=True)
-    filtered = {g:[t for t in pool if gate.at[t.signal_date,g]] for g in GATES}
+    return inp
 
-    def save(x, name):
-        df = pd.DataFrame(x)
-        df.to_csv(out/(name+".csv"), index=False, encoding="utf-8-sig", float_format="%.10g")
-        return df
 
-    save(gate.rename_axis("日期").reset_index(), "weather")
-
+def accounts(inp, filtered, capital, monthly):
+    """为同一组入金配置共享 ETF 回放，股票按候选集分别独立成交。"""
+    if capital <= 0 or monthly < 0:
+        raise ValueError("本金须为正，月供不能为负")
     @lru_cache(128)
     def etf(i, z, share, cost):
         start = w.D.get_loc(D[i])
@@ -168,6 +160,27 @@ def run(out, capital, monthly):
                    股跌30基金跌20=t.股跌30基金跌20.min(),同跌25=t.极端.min())
         return row, t
 
+    return replay, hot, etf
+
+
+def run(out, capital, monthly):
+    if capital <= 0 or monthly < 0:
+        raise ValueError("本金须为正，月供不能为负")
+    out.mkdir(parents=True, exist_ok=True)
+    inp = load_inputs()
+    gate = weather(inp)
+    pool = inp.candidates("连续二板", bt.signal_ma10_shrink_lowbuy, "fixed_tp30",
+                          use_hs_ma20=True, min_breadth=4, sl=-.10, take_profit=.25, consecutive=True)
+    filtered = {g:[t for t in pool if gate.at[t.signal_date,g]] for g in GATES}
+
+    def save(x, name):
+        df = pd.DataFrame(x)
+        df.to_csv(out/(name+".csv"), index=False, encoding="utf-8-sig", float_format="%.10g")
+        return df
+
+    save(gate.rename_axis("日期").reset_index(), "weather")
+
+    replay, hot, etf = accounts(inp, filtered, capital, monthly)
     grid, controls, mix, daily = [], [], [], []
     # 仓位上限在下单时生效。不同持股数另做总预算同为 50% 的对照。
     for n in SEATS:
