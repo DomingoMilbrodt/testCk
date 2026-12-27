@@ -1,0 +1,10 @@
+{
+  "scanned_stocks": 5098,
+  "scan_start": "2023-12-27",
+  "scan_end": "2026-12-27",
+  "fetch_start": "2023-04-01",
+  "cooldown_days": 60,
+  "event_count": 6221,
+  "unique_stocks": 2904,
+  "scanned_at": "2026-12-27T14:14:35+08:00"
+}
