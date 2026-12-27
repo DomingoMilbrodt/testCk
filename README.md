@@ -10,6 +10,8 @@
 
 [动态配置、黄金卖点与组合回撤控制](research/dynamic/README.md) · [查看月末实际持仓](research/dynamic/holdings.csv)
 
+[红利低波限仓与国债 ETF](research/bonds/README.md) · [查看 35 组回测](research/bonds/results.csv)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。
