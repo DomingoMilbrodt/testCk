@@ -18,6 +18,8 @@
 
 [回撤后加仓与预留现金成本](research/dips/README.md) · [下载加仓试算页](research/dips/compare.html)
 
+[27 组参数逐季验证与风险压力测试](research/validation/README.md) · [参数与季度收益图](research/validation/stability.png)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。
