@@ -96,7 +96,7 @@ def _plot_outcome_distribution(res: HotStockAnalysisResult, out_path: Path) -> N
     ax1.grid(True, axis="y", linestyle="--", alpha=0.35)
 
     # 右图：60日 vs 250日最大涨幅对比（核实“无后续行情”比例）
-    mature = res.events[res.events["fwd_days"] >= 120]
+    mature = res.events[res.events["fwd_days"] >= 250]
     g250 = mature["max_gain_250d"].dropna().clip(lower=-0.2, upper=5.0) * 100.0
     ax2.hist(g250, bins=40, color="#2563EB", alpha=0.72, edgecolor="white")
     for thresh, label, col in [
@@ -295,15 +295,17 @@ def generate_hot_stock_report(
         f"- **数据来源**：免费零 Key 腾讯证券原始日线与除权除息明细（覆盖全量活跃沪深 A 股 `{scan_meta.get('scanned_stocks', '-')}` 只，已剔除 ST/*ST、退市股及次新股上市前 5 个无涨跌幅交易日）",
         f"- **扫描区间**：`{scan_meta.get('scan_start', '-')}` 至 `{scan_meta.get('scan_end', '-')}`（近 3 年完整窗口）",
         f"- **触发定义**：当日封死涨停（主板 10% / 创业板与科创板 20%，严格按除权除息昨收计算）且近 5 个交易日内涨停次数 ≥ 2；同一股票触发后设 `{scan_meta.get('cooldown_days', 60)}` 个交易日冷却期去重，共捕获 **`{len(res.events)}`** 次独立热点启动事件（涉及 `{res.events['code'].nunique()}` 只股票）。",
-        "- **复权与收益口径**：全部采用基于除权除息字典重构的**严格乘法复权价**（避免前复权减法失真与送转股干扰），统计触发日收盘后未来 60 日 / 250 日（1年）的最高涨幅、收盘收益、最大回撤及次日可交易开盘介入模拟收益。",
-        "- **右删失处理**：为防止近几个月刚触发、尚未走完行情的标的拉低翻倍统计，核心分布与模型重点报告**成熟研究队列（后续 ≥ 120 交易日）**与**完整一年队列（后续 ≥ 250 交易日）**。",
+        "- **复权与收益口径**：全部采用基于除权除息字典重构的**乘法复权价**，统计触发日收盘后未来 60 日 / 250 日（1年）的最高涨幅、收盘收益、相对触发日的低点跌幅及次日可交易开盘介入模拟收益。",
+        "- **观察期**　年度分层、因子、翻倍目标均要求观察满 250 个交易日，60 日目标要求满 60 日。个股低点跌幅相对触发收盘计算。",
+        "- **模型**　沿用旧版候选队列 65% 所在日期为界，同日全部划到测试侧。只用训练集估算缩尾边界，剔除跨界标签。新数据用个股实际标签截止日，旧缓存用切分日至扫描末日全部工作日数作保守隔离。有效训练期可能明显缩短。",
+        "- **限制**　股票池由扫描时活跃状态决定，历史 ST 及退市样本不完整。事件统计沿用原始扫描，二波组合另核验两次涨停。模型分数不参与二波交易。",
         "- **免责声明**：本报告仅用于历史数据量化分析与建模研究，**不构成任何投资建议**。",
         "",
         "## 一、核心全景：翻倍/3倍/5倍股有多少？完全没后续行情的有多少？",
         "",
         _df_to_md(res.cohort_summary),
         "",
-        "### 1 年内最高涨幅分层分布（成熟队列，后续 ≥ 120 交易日）",
+        "### 1 年内最高涨幅分层分布（后续满 250 交易日）",
         "",
         _df_to_md(res.tier_distribution_250d),
         "",
@@ -328,7 +330,7 @@ def generate_hot_stock_report(
     for title, tbl in res.factor_tables.items():
         lines.extend([f"### {title}", "", _df_to_md(tbl), ""])
 
-    lines.extend(["## 三、热点股票走势预测模型（严格按时间切分样本外验证）", ""])
+    lines.extend(["## 三、热点股票走势预测模型（按日期切分，隔离训练标签窗口）", ""])
     for m_ev in (res.model_double, res.model_strong, res.model_trap):
         if m_ev is None:
             continue
@@ -346,7 +348,7 @@ def generate_hot_stock_report(
 
     lines.extend(
         [
-            "![样本外模型五分位检验与特征权重](charts/model_oos_quintiles.png)",
+            "![样本外模型五分位检验与特征权重](charts/model_oos_quintiles.png)" if res.model_double else "完整标签不足，未拟合翻倍模型。",
             "",
             "## 四、近三年典型多倍大牛股案例（Top 20，按触发后 1 年内最高涨幅排序）",
             "",

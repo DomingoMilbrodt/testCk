@@ -1,19 +1,10 @@
-"""A股热点股“5日两板 -> 缩量回踩低吸/二波转强 + 分批/两段止盈”全样本实盘级回测引擎。
-
-严格遵守 A 股真实交易制度与零未来函数原则：
-1. 信号（含个股缩量回踩、沪深300均线择时、当日热点企稳广度共振）严格在 t_sig 日收盘确认（仅用 <= t_sig 数据）；
-2. 买入在 t_sig+1 日开盘执行：一字涨停自动跳过（买不进）；低吸策略采用 9:25 集合竞价限价单机制（开盘高开 > +3% 不追买）；
-3. 严格执行 T+1（买入当日不可卖出）；
-4. 止损/止盈信号在收盘触发，次日开盘离场；若离场日开盘一字跌停（卖不出），顺延至首个开板日开盘离场；
-5. 双边交易成本与滑点合计 21 bps（买 8 bps，卖 13 bps 含印花税）；
-6. 真实账户日频盯市精确支持分批止盈（首半仓到账即时回流现金计息，剩余半仓按实时收盘价盯市），并附 15 次随机同日选股中位数检验杜绝排序运气。
-"""
+"""热点股二波回测。按信号收盘排序，次日竞价预留资金，逐日估值。"""
 
 from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace, asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -47,9 +38,9 @@ class TradeRecord:
     gap_days: int
     signal_date: str
     entry_date: str
-    exit_date: str
+    exit_date: str | None
     entry_price: float
-    exit_price: float
+    exit_price: float | None
     net_return: float
     peak_return: float
     hold_days: int
@@ -59,7 +50,12 @@ class TradeRecord:
     rank_score: float = 0.0
     partial_exit_date: str | None = None
     partial_exit_frac: float = 0.0
-    partial_realized_ratio: float = 0.0  # 首笔部分卖出回流现金占初始投入 alloc 的倍数
+    partial_realized_ratio: float = 0.0  # 首笔部分卖出回流现金占初始投入的倍数
+    order_limit: float | None = None
+    rejected: str = ""
+    shares: int = 0
+    allocation: float = 0.0
+    mark_date: str = ""
 
 
 def cache_triggered_klines(
@@ -186,16 +182,13 @@ def _prepare_stock_arrays(df: pd.DataFrame, limit_ratio: float) -> dict[str, Any
         pre_c > 0, np.floor(pre_c * (1.0 - limit_ratio) * 100.0 + 0.5 + 1e-9) / 100.0, np.nan
     )
 
-    unbuyable_open = np.isfinite(limit_up_px) & (o >= limit_up_px - 0.01) & (abs(o - h) <= 1e-6)
-    unsellable_open = (
-        np.isfinite(limit_dn_px)
-        & (o <= limit_dn_px + 0.01)
-        & (abs(o - h) <= 1e-6)
-        & (abs(o - lo) <= 1e-6)
-    )
+    # 竞价时不能用当天最高/最低判断能否成交。触及不利方向的限价就放弃。
+    invalid = ~np.isfinite(o) | (o <= 0) | ~np.isfinite(pre_c) | (pre_c <= 0)
+    unbuyable_open = invalid | (o >= limit_up_px - 1e-8)
+    unsellable_open = invalid | (o <= limit_dn_px + 1e-8)
     is_zt_close = (
         np.isfinite(limit_up_px)
-        & (c >= limit_up_px - 0.01)
+        & (c >= limit_up_px - 1e-8)
         & (abs(c - h) <= 1e-6)
         & (pct >= limit_ratio * 100.0 - 0.5)
     )
@@ -206,6 +199,11 @@ def _prepare_stock_arrays(df: pd.DataFrame, limit_ratio: float) -> dict[str, Any
         "n": n,
         "dates": dates,
         "date_to_idx": {d: i for i, d in enumerate(dates)},
+        "raw_open": o,
+        "raw_close": c,
+        "ratio": limit_ratio,
+        "reference": pre_c,
+        "limit_up": limit_up_px,
         "ao": ao,
         "ah": ah,
         "al": al,
@@ -224,12 +222,12 @@ def _prepare_stock_arrays(df: pd.DataFrame, limit_ratio: float) -> dict[str, Any
 
 
 def _find_sell_open_idx(arr: dict[str, Any], signal_idx: int) -> int | None:
-    """给定收盘卖出信号日 signal_idx，返回次日或首个非一字跌停可成交开盘日索引。"""
+    """给定收盘卖出信号日 signal_idx，返回次日或首个非跌停可成交开盘日索引。"""
     n = arr["n"]
-    for j in range(signal_idx + 1, min(n, signal_idx + 15)):
+    for j in range(signal_idx + 1, n):
         if not arr["unsellable_open"][j] and np.isfinite(arr["ao"][j]) and arr["ao"][j] > 0:
             return j
-    return min(n - 1, signal_idx + 1) if signal_idx + 1 < n else None
+    return None
 
 
 def simulate_exit_from_entry(
@@ -239,6 +237,7 @@ def simulate_exit_from_entry(
     exit_mode: str = "partial_tp30_runner",
     hard_stop: float = -0.12,
     max_hold_days: int = 90,
+    take_profit: float = 0.30,
 ) -> dict[str, Any] | None:
     """从 entry_idx 开盘买入出发执行离场规则（严格 T+1、收盘触发次日开盘成交、跌停顺延）。
 
@@ -252,7 +251,7 @@ def simulate_exit_from_entry(
     - 'ma20_only': 硬止损 + 全程收盘破 MA20 离场
     """
     n = arr["n"]
-    if entry_idx >= n - 1:
+    if entry_idx >= n:
         return None
     entry_px = float(arr["ao"][entry_idx])
     if not np.isfinite(entry_px) or entry_px <= 0:
@@ -266,7 +265,7 @@ def simulate_exit_from_entry(
 
     peak_px = max(entry_px, float(ah[entry_idx]))
     peak_ret = peak_px / entry_px - 1.0
-    max_idx = min(n - 2, entry_idx + max_hold_days)
+    max_idx = min(n - 1, entry_idx + max_hold_days)
 
     rem_weight = 1.0
     realized_cash = 0.0
@@ -274,16 +273,20 @@ def simulate_exit_from_entry(
     partial_exit_date: str | None = None
     partial_exit_frac = 0.0
     partial_realized_ratio = 0.0
-    last_reason = "满90日到期离场"
-    last_exit_idx = entry_idx + 1
+    last_reason = "未平仓"
+    last_exit_idx = None
+    pending_until = entry_idx
 
     def _exec_sell(sig_i: int, frac: float, reason: str) -> int:
         nonlocal rem_weight, realized_cash, partial_exit_date, partial_exit_frac
-        nonlocal partial_realized_ratio, last_reason, last_exit_idx
+        nonlocal partial_realized_ratio, last_reason, last_exit_idx, pending_until
         sell_i = _find_sell_open_idx(arr, sig_i)
         if sell_i is None:
-            sell_i = min(n - 1, sig_i)
-        sell_px = float(arr["ao"][sell_i]) if sell_i > sig_i else float(ac[sell_i])
+            last_reason = "未平仓，待卖出：" + reason
+            pending_until = n
+            return n
+        pending_until = sell_i
+        sell_px = float(arr["ao"][sell_i])
         sell_w = min(frac, rem_weight)
         cash_add = sell_w * net_shares_unit * sell_px * (1.0 - SELL_COST)
         realized_cash += cash_add
@@ -293,32 +296,37 @@ def simulate_exit_from_entry(
             partial_realized_ratio = float(cash_add)
         rem_weight -= sell_w
         last_reason = reason
-        last_exit_idx = sell_i
+        last_exit_idx = sell_i if rem_weight <= 1e-6 else None
         return sell_i
 
     sl_label = f"硬止损{int(round(hard_stop * 100))}%"
 
-    # 严格 T+1：entry_idx 当日不可卖出，从 entry_idx + 1 收盘起检查信号
-    for k in range(entry_idx + 1, max_idx + 1):
+    # 买入当日收盘可以生成信号，最早下一交易日开盘卖出。
+    for k in range(entry_idx, max_idx + 1):
         peak_px = max(peak_px, float(ah[k]))
         peak_ret = peak_px / entry_px - 1.0
         cur_ret = float(ac[k]) / entry_px - 1.0
         dd_from_peak = float(ac[k]) / peak_px - 1.0
         held = k - entry_idx
 
+        if k < pending_until:
+            continue
+        if held >= max_hold_days:
+            _exec_sell(k, rem_weight, f"满{max_hold_days}日到期离场")
+            break
         if exit_mode == "fixed_tp30":
-            if cur_ret <= hard_stop:
+            if cur_ret <= hard_stop + 1e-12:
                 _exec_sell(k, 1.0, sl_label)
                 break
-            if cur_ret >= 0.30:
-                _exec_sell(k, 1.0, "固定止盈+30%")
+            if cur_ret >= take_profit - 1e-12:
+                _exec_sell(k, 1.0, f"固定止盈+{take_profit:.0%}")
                 break
         elif exit_mode == "partial_tp30_runner":
             if partial_exit_date is None:
-                if cur_ret <= hard_stop:
+                if cur_ret <= hard_stop + 1e-12:
                     _exec_sell(k, 1.0, sl_label)
                     break
-                if cur_ret >= 0.30:
+                if cur_ret >= 0.30 - 1e-12:
                     _exec_sell(k, 0.50, "半仓+30%锁利")
             else:
                 if cur_ret <= 0.05:
@@ -334,7 +342,7 @@ def simulate_exit_from_entry(
                         break
         elif exit_mode in ("two_stage", "two_stage_clean"):
             if peak_ret < 0.30:
-                if cur_ret <= hard_stop:
+                if cur_ret <= hard_stop + 1e-12:
                     _exec_sell(k, 1.0, sl_label)
                     break
             elif peak_ret < 0.70:
@@ -346,28 +354,28 @@ def simulate_exit_from_entry(
                     _exec_sell(k, 1.0, "三段MA5/15%锁利")
                     break
         elif exit_mode == "trail15":
-            if cur_ret <= hard_stop:
+            if cur_ret <= hard_stop + 1e-12:
                 _exec_sell(k, 1.0, sl_label)
                 break
             if dd_from_peak <= -0.15:
                 _exec_sell(k, 1.0, "回撤15%止盈")
                 break
         elif exit_mode == "fixed_hold30":
-            if cur_ret <= hard_stop:
+            if cur_ret <= hard_stop + 1e-12:
                 _exec_sell(k, 1.0, sl_label)
                 break
             if held >= 30:
                 _exec_sell(k, 1.0, "持有30日离场")
                 break
         elif exit_mode == "ma10_only":
-            if cur_ret <= hard_stop:
+            if cur_ret <= hard_stop + 1e-12:
                 _exec_sell(k, 1.0, sl_label)
                 break
             if held >= 2 and np.isfinite(ma10[k]) and ac[k] < ma10[k]:
                 _exec_sell(k, 1.0, "破MA10离场")
                 break
         elif exit_mode == "ma20_only":
-            if cur_ret <= hard_stop:
+            if cur_ret <= hard_stop + 1e-12:
                 _exec_sell(k, 1.0, sl_label)
                 break
             if held >= 2 and np.isfinite(ma20[k]) and ac[k] < ma20[k]:
@@ -379,15 +387,13 @@ def simulate_exit_from_entry(
         if rem_weight <= 1e-6:
             break
 
-    if rem_weight > 1e-6:
-        _exec_sell(max_idx, rem_weight, "满90日到期离场")
-
-    net_ret = float(realized_cash - 1.0)
+    if last_exit_idx is None and pending_until < n:
+        last_reason = "未平仓"
     return {
         "exit_idx": last_exit_idx,
-        "net_return": net_ret,
+        "net_return": realized_cash - 1.0 if last_exit_idx is not None else np.nan,
         "peak_return": float(peak_ret),
-        "eff_exit_price": float(entry_px * realized_cash),
+        "eff_exit_price": float(arr["ao"][last_exit_idx]) if last_exit_idx is not None else None,
         "exit_reason": last_reason,
         "partial_exit_date": partial_exit_date,
         "partial_exit_frac": partial_exit_frac,
@@ -404,7 +410,7 @@ SignalFn = Callable[[dict[str, Any], int, pd.Series], int | None]
 
 def signal_next_day_chase(arr: dict[str, Any], t: int, ev: pd.Series) -> int | None:
     """S0 基准信号：触发日 t 收盘直接产生信号，次日开盘追高。"""
-    return t if t + 1 < arr["n"] else None
+    return t
 
 
 def signal_ma10_reclaim_chase(arr: dict[str, Any], t: int, ev: pd.Series) -> int | None:
@@ -418,7 +424,7 @@ def signal_ma10_reclaim_chase(arr: dict[str, Any], t: int, ev: pd.Series) -> int
 
     pulled = False
     shrank = False
-    for s in range(t + 1, min(n - 1, t + 26)):
+    for s in range(t + 1, min(n, t + 26)):
         m10 = arr["ma10"][s]
         if np.isfinite(m10) and (arr["al"][s] <= m10 * 1.015 or arr["ac"][s] <= m10 * 1.02):
             pulled = True
@@ -461,7 +467,7 @@ def signal_ma10_shrink_lowbuy(
     if trig_vol <= 0:
         return None
 
-    for s in range(t + 2, min(n - 1, t + 21)):
+    for s in range(t + 2, min(n, t + 21)):
         m10 = arr["ma10"][s]
         m20 = arr["ma20"][s]
         if not (np.isfinite(m10) and np.isfinite(m20)):
@@ -497,7 +503,7 @@ def signal_ma20_shrink_lowbuy(
     if trig_vol <= 0:
         return None
 
-    for s in range(t + 3, min(n - 1, t + 31)):
+    for s in range(t + 3, min(n, t + 31)):
         m20 = arr["ma20"][s]
         if not np.isfinite(m20):
             continue
@@ -513,7 +519,7 @@ def signal_ma20_shrink_lowbuy(
 
 
 def compute_candidate_rank_score(ev: pd.Series) -> float:
-    """零未来函数同日多信号排序得分（越低越优先）：偏好低启动位置、中小流通市值、非爆量触发。"""
+    """收盘同日多信号排序得分（越低越优先）：偏好低启动位置、中小流通市值、非爆量触发。"""
     cap = float(ev["est_float_cap_yi_t"]) if pd.notna(ev.get("est_float_cap_yi_t")) else 100.0
     pre60 = float(ev["ret_pre_60d"]) if pd.notna(ev.get("ret_pre_60d")) else 0.20
     turn_t = float(ev["turnover_t"]) if pd.notna(ev.get("turnover_t")) else 15.0
@@ -529,132 +535,136 @@ def simulate_portfolio_curve(
     initial_capital: float = 1_000_000.0,
     cash_annual_rate: float = 0.015,
     preserve_order: bool = False,
+    cost_multiplier: float = 1.,
 ) -> tuple[pd.Series, dict[str, Any]]:
-    """按严格时间顺序执行真实账户日频盯市模拟（精确支持分批止盈现金回流与空仓货基计息）。"""
-    if not trades or not trading_dates:
-        empty = pd.Series(
-            [1.0],
-            index=pd.to_datetime([trading_dates[0]] if trading_dates else ["2024-01-02"]),
-        )
-        return empty, {
-            "executed_trades": 0,
-            "total_return": 0.0,
-            "cagr": 0.0,
-            "ann_vol": 0.0,
-            "sharpe": 0.0,
-            "max_drawdown": 0.0,
-            "calmar": np.nan,
-            "annual_returns": {},
-        }
-
-    ordered = (
-        list(trades)
-        if preserve_order
-        else sorted(trades, key=lambda x: (x.entry_date, x.rank_score, x.code))
-    )
-    by_entry_date: dict[str, list[TradeRecord]] = {}
+    """按严格时间顺序执行模拟账户日频盯市模拟（精确支持分批止盈现金回流与空仓货基计息）。"""
+    if len(trading_dates) == 0 or max_positions < 1 or initial_capital <= 0:
+        raise ValueError("需要交易日、正数持仓上限和本金")
+    buy, sell = BUY_COST * cost_multiplier, SELL_COST * cost_multiplier
+    if not (0 <= buy < 1 and 0 <= sell < 1):
+        raise ValueError("交易费率无效")
+    ordered = trades if preserve_order else sorted(trades, key=lambda t: (t.rank_score, t.code))
+    by_date: dict[str, list[TradeRecord]] = {}
     for tr in ordered:
-        by_entry_date.setdefault(tr.entry_date, []).append(tr)
-
-    daily_cash_ret = (1.0 + cash_annual_rate) ** (1.0 / 252.0) - 1.0
+        by_date.setdefault(tr.entry_date, []).append(tr)
+    interest = (1.0 + cash_annual_rate) ** (1.0 / 252.0)
     cash = initial_capital
-    active: list[dict[str, Any]] = []
-    executed_trades: list[TradeRecord] = []
-
-    nav_vals: list[float] = []
-    used_dates: list[str] = []
-
-    for dt in trading_dates:
-        cash *= 1.0 + daily_cash_ret
-
-        # 1. 处理分批卖出首半仓回流与最终清仓回流
-        still_active: list[dict[str, Any]] = []
-        for pos in active:
-            tr: TradeRecord = pos["trade"]
-            if (
-                not pos["partial_settled"]
-                and tr.partial_exit_date is not None
-                and dt >= tr.partial_exit_date
-            ):
-                cash += pos["alloc"] * tr.partial_realized_ratio
-                pos["partial_settled"] = True
-
-            if dt >= tr.exit_date:
-                if pos["partial_settled"]:
-                    rem_cash = pos["alloc"] * ((1.0 + tr.net_return) - tr.partial_realized_ratio)
-                else:
-                    rem_cash = pos["alloc"] * (1.0 + tr.net_return)
-                cash += rem_cash
-            else:
-                still_active.append(pos)
-        active = still_active
-
-        # 2. 开盘按零未来函数优先级在空闲槽位建仓
-        held_syms = {p["trade"].symbol for p in active}
-        for tr in by_entry_date.get(dt, []):
-            if len(active) >= max_positions:
+    active: dict[str, TradeRecord] = {}
+    values: dict[str, float] = {}
+    fills, orders, wealth, balances = [], [], [], []
+    for i, dt in enumerate(trading_dates):
+        if i:
+            cash *= interest
+        # 预挂单阶段只使用昨日已有现金和空位。卖单与买单同时参加竞价。
+        slots = max_positions - len(active)
+        reserved = min(cash / slots, (cash + sum(values.values())) / max_positions) if slots else 0.
+        planned = []
+        seen = set(active)
+        for tr in by_date.get(dt, []):
+            if len(planned) >= slots:
                 break
-            if tr.symbol in held_syms:
+            if tr.symbol in seen or reserved <= 0:
                 continue
-            free_slots = max_positions - len(active)
-            total_eq = cash + sum(p["cur_val"] for p in active)
-            alloc = min(cash / free_slots, total_eq / max_positions)
-            if alloc < 1000.0:
+            arr = stock_arrays[tr.symbol]
+            j = arr["date_to_idx"].get(dt)
+            # 老版外部调用者可省略限价，改用当日涨停限价确定数量。
+            limit = tr.order_limit
+            if limit is None and j is not None:
+                limit = arr["limit_up"][j]
+            if not limit or not np.isfinite(limit) or limit <= 0:
                 continue
-            cash -= alloc
-            active.append(
-                {
-                    "trade": tr,
-                    "alloc": alloc,
-                    "cur_val": alloc,
-                    "partial_settled": False,
-                }
-            )
-            held_syms.add(tr.symbol)
-            executed_trades.append(tr)
+            qty = int(reserved * (1 - buy) / limit)
+            if tr.board != "star":
+                qty = qty // 100 * 100
+            if qty < (200 if tr.board == "star" else 100):
+                continue
+            planned.append((tr, qty, limit, j))
+            seen.add(tr.symbol)
 
-        # 3. 收盘按真实剩余份额精确盯市
-        mkt_val = 0.0
-        for pos in active:
-            tr = pos["trade"]
-            arr = stock_arrays.get(tr.symbol)
-            rem_frac = (1.0 - tr.partial_exit_frac) if pos["partial_settled"] else 1.0
-            if arr is not None:
-                idx = arr["date_to_idx"].get(dt)
-                if idx is not None and tr.entry_price > 0:
-                    pos["cur_val"] = pos["alloc"] * rem_frac * (arr["ac"][idx] / tr.entry_price)
-            mkt_val += pos["cur_val"]
+        for sym, pos in list(active.items()):
+            if pos.partial_exit_date == dt:
+                cash += pos.allocation * pos.partial_realized_ratio
+            if pos.exit_date == dt:
+                cash += pos.allocation * (1 + pos.net_return - pos.partial_realized_ratio)
+                del active[sym]
+                del values[sym]
 
-        nav_vals.append((cash + mkt_val) / initial_capital)
-        used_dates.append(dt)
+        for tr, qty, limit, j in planned:
+            arr = stock_arrays[tr.symbol]
+            reason = tr.rejected
+            if j is None:
+                reason = "缺行情或停牌"
+            elif arr["unbuyable_open"][j]:
+                reason = "涨停或无有效开盘"
+            elif arr["raw_open"][j] > limit + 1e-8:
+                reason = "超过限价"
+            orders.append(dict(date=dt, symbol=tr.symbol, shares=qty, limit=limit,
+                               status=reason or "成交", budget=reserved))
+            if reason:
+                continue
+            cost = qty * arr["raw_open"][j] / (1 - buy)
+            cash -= cost
+            pos = replace(tr, shares=qty, allocation=cost)
+            # 模拟半仓时按入场股数取整。小于两笔最低数量的持仓在首次止盈时一次卖完。
+            if tr.exit_date:
+                pos.net_return = (1 - buy) * (1 - sell) * tr.exit_price / tr.entry_price - 1
+            if pos.partial_exit_date:
+                half = qty // 2 if tr.board == "star" else qty // 200 * 100
+                frac = half / qty if half >= (200 if tr.board == "star" else 100) else 1.
+                j1 = arr["date_to_idx"][tr.partial_exit_date]
+                first_ratio = (1 - buy) * (1 - sell) * arr["ao"][j1] / tr.entry_price
+                if frac == 1.:
+                    pos = replace(pos, exit_date=tr.partial_exit_date, exit_price=arr["ao"][j1],
+                                  hold_days=j1-j, net_return=first_ratio-1, exit_reason="不足分批，全部止盈",
+                                  partial_exit_date=None, partial_exit_frac=0., partial_realized_ratio=0.,
+                                  peak_return=arr["ah"][j:j1].max()/tr.entry_price-1)
+                else:
+                    pos.partial_exit_frac = frac
+                    pos.partial_realized_ratio = frac * first_ratio
+                    if tr.exit_date:
+                        final_ratio = (1 - buy) * (1 - sell) * tr.exit_price / tr.entry_price
+                        pos.net_return = pos.partial_realized_ratio + (1-frac) * final_ratio - 1
+            active[tr.symbol] = pos
+            fills.append(pos)
 
-    nav = pd.Series(nav_vals, index=pd.to_datetime(used_dates))
-    rets = nav.pct_change().dropna()
-    years = max(len(rets) / 252.0, 1e-6)
-    tot_ret = float(nav.iloc[-1] / nav.iloc[0] - 1.0)
-    cagr = (1.0 + tot_ret) ** (1.0 / years) - 1.0 if (1.0 + tot_ret) > 0 else -1.0
-    vol = float(rets.std(ddof=1) * np.sqrt(252.0)) if len(rets) > 1 else 0.0
-    sharpe = (
-        float(((rets.mean() - 0.02 / 252.0) / rets.std(ddof=1)) * np.sqrt(252.0))
-        if vol > 1e-9
-        else 0.0
-    )
-    mdd = float((nav / nav.cummax() - 1.0).min())
-    calmar = float(cagr / abs(mdd)) if mdd < -1e-6 else np.nan
-
-    ann_rets: dict[int, float] = {}
-    for yr, grp in rets.groupby(rets.index.year):
-        ann_rets[int(yr)] = float((1.0 + grp).prod() - 1.0)
-
+        for sym, pos in active.items():
+            arr = stock_arrays[sym]
+            idx = arr["date_to_idx"].get(dt)
+            if idx is None:
+                continue  # 停牌期间保留上一有效估值，记录其实际日期
+            rem = 1 - pos.partial_exit_frac if pos.partial_exit_date and dt >= pos.partial_exit_date else 1.
+            values[sym] = pos.allocation * (1 - buy) * rem * arr["ac"][idx] / pos.entry_price
+            pos.mark_date = dt
+        if cash < -1e-5 or len(active) > max_positions:
+            raise ArithmeticError("账户透支或超出持仓数")
+        wealth.append((cash + sum(values.values())) / initial_capital)
+        balances.append(cash)
+    # 截断回放时不能把未来成交日期、价格或峰值写入明细。
+    for sym, pos in active.items():
+        arr = stock_arrays[sym]
+        last = arr["date_to_idx"][pos.mark_date]
+        first = arr["date_to_idx"][pos.entry_date]
+        pos.exit_date = pos.exit_price = None
+        pos.net_return = np.nan
+        pos.exit_reason = "未平仓"
+        pos.hold_days = last - first
+        pos.peak_return = arr["ah"][first:last+1].max() / pos.entry_price - 1
+        if pos.partial_exit_date and pos.partial_exit_date > trading_dates[-1]:
+            pos.partial_exit_date = None
+            pos.partial_exit_frac = pos.partial_realized_ratio = 0.
+    nav = pd.Series(wealth, index=pd.to_datetime(trading_dates))
+    rets = nav / nav.shift(1, fill_value=1.) - 1
+    years = max((nav.index[-1] - nav.index[0]).days, 1) / 365.25
+    tot_ret = float(nav.iloc[-1] - 1)
+    cagr = float(nav.iloc[-1] ** (1 / years) - 1) if len(nav) > 1 else np.nan
+    vol = float(rets.std() * np.sqrt(252))
+    sharpe = (rets.mean() * 252 - 0.02) / vol if vol > 1e-9 else 0.
+    mdd = float((nav / nav.cummax().clip(lower=1.) - 1).min())
     return nav, {
-        "executed_trades": len(executed_trades),
-        "total_return": tot_ret,
-        "cagr": cagr,
-        "ann_vol": vol,
-        "sharpe": sharpe,
-        "max_drawdown": mdd,
-        "calmar": calmar,
-        "annual_returns": ann_rets,
+        "executed_trades": len(fills), "fills": fills, "orders": orders, "cash": balances,
+        "total_return": tot_ret, "cagr": cagr, "ann_vol": vol, "sharpe": sharpe,
+        "max_drawdown": mdd, "calmar": cagr / abs(mdd) if mdd < 0 else np.nan,
+        "annual_returns": ((1 + rets).groupby(rets.index.year).prod() - 1).to_dict(),
     }
 
 
@@ -669,7 +679,7 @@ def compute_random_order_median_return(
 ) -> float:
     """对同日多候选信号执行 15 次随机打乱排序并回测组合累计收益中位数，检验是否依赖运气排序。"""
     if not trades:
-        return 0.0
+        return simulate_portfolio_curve([], stock_arrays, trading_dates)[1]["total_return"]
     rng = np.random.default_rng(seed)
     tots: list[float] = []
     for _ in range(n_trials):
@@ -692,13 +702,11 @@ def _summarize_trades(
     *,
     rnd_median_tot: float | None = None,
 ) -> dict[str, Any]:
-    n = len(trades)
-    if n == 0:
-        return {"策略": strategy_name, "信号笔数": 0}
-    rets = np.array([t.net_return for t in trades], dtype=float)
+    closed = [tr for tr in port_metrics["fills"] if tr.exit_date is not None]
+    rets = np.array([t.net_return for t in closed], dtype=float)
     wins = rets[rets > 0]
     losses = rets[rets <= 0]
-    win_rate = float((rets > 0).mean()) * 100.0
+    win_rate = float((rets > 0).mean()) * 100.0 if closed else np.nan
     avg_win = float(wins.mean()) * 100.0 if len(wins) else 0.0
     avg_loss = float(losses.mean()) * 100.0 if len(losses) else 0.0
     payoff_ratio = abs(avg_win / avg_loss) if avg_loss < -1e-9 else np.nan
@@ -710,15 +718,18 @@ def _summarize_trades(
 
     row: dict[str, Any] = {
         "策略": strategy_name,
-        "信号笔数": n,
-        "实盘执行": int(port_metrics["executed_trades"]),
+        "候选": len(trades),
+        "委托": len(port_metrics["orders"]),
+        "平仓": len(closed),
+        "未平仓": port_metrics["executed_trades"] - len(closed),
+        "模拟买入": int(port_metrics["executed_trades"]),
         "单笔胜率%": round(win_rate, 1),
         "盈亏比": round(payoff_ratio, 2) if np.isfinite(payoff_ratio) else np.nan,
         "盈利因子(PF)": round(profit_factor, 2) if np.isfinite(profit_factor) else np.nan,
-        "单笔期望%": round(float(rets.mean()) * 100.0, 2),
+        "单笔期望%": round(float(rets.mean()) * 100.0, 2) if closed else np.nan,
         "捕获>=50%": int((rets >= 0.50).sum()),
         "捕获翻倍": int((rets >= 1.00).sum()),
-        "均持股日": round(float(np.mean([t.hold_days for t in trades])), 1),
+        "均持股日": round(float(np.mean([t.hold_days for t in closed])), 1) if closed else np.nan,
         "组合累计%": round(port_metrics["total_return"] * 100.0, 1),
         "随机排序中位%": round(rnd_median_tot * 100.0, 1) if rnd_median_tot is not None else np.nan,
         "组合年化%": round(port_metrics["cagr"] * 100.0, 1),
@@ -767,12 +778,12 @@ def _plot_equity_curves(
             continue
         col, lw, ls = palette.get(name, ("#374151", 1.5, "-"))
         ax1.plot(nav.index, nav.values, color=col, linewidth=lw, linestyle=ls, label=name)
-        dd = (nav / nav.cummax() - 1.0) * 100.0
+        dd = (nav / nav.cummax().clip(lower=1.) - 1.0) * 100.0
         ax2.plot(dd.index, dd.values, color=col, linewidth=max(1.1, lw * 0.65), alpha=0.85)
 
     ax1.axhline(1.0, color="#6B7280", linewidth=0.8, linestyle=":")
     ax1.set_title(
-        f"“5日两板”二波低吸实战回测：真实账户资金曲线（初始100万，最多{max_positions}只等权，含T+1与21bps成本）",
+        f"“5日两板”二波低吸实战回测：模拟账户资金曲线（初始100万，最多{max_positions}只等权，含T+1与21bps成本）",
         fontsize=12.5,
         pad=10,
     )
@@ -809,14 +820,14 @@ def _plot_strategy_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
     ax1.set_yticklabels(labels, fontsize=9.0)
     ax1.set_xlabel("单笔交易平均净收益 (%)")
     ax1.set_title("逐笔期望收益与盈利因子 (PF > 1.0 为正期望)", fontsize=11.5, pad=10)
-    ax1.set_xlim(min(ev_vals.min() - 2.6, -5.8), max(ev_vals.max() + 3.0, 6.8))
+    ax1.set_xlim(min(ev_vals.min() - 6, -5.8), max(ev_vals.max() + 6, 6.8))
     ax1.grid(True, axis="x", linestyle="--", alpha=0.35)
 
-    # 右图：真实账户累计收益 vs 随机排序中位数 vs 最大回撤
+    # 右图：模拟账户累计收益 vs 随机排序中位数 vs 最大回撤
     tot_vals = summary_df["组合累计%"].to_numpy(dtype=float)
     rnd_vals = summary_df["随机排序中位%"].to_numpy(dtype=float)
     h = 0.34
-    ax2.barh(y + h / 2, tot_vals, height=h, color="#2563EB", alpha=0.90, label="零未来排序累计%")
+    ax2.barh(y + h / 2, tot_vals, height=h, color="#2563EB", alpha=0.90, label="规则排序累计%")
     ax2.barh(y - h / 2, rnd_vals, height=h, color="#10B981", alpha=0.82, label="15次随机选股中位%")
     ax2.axvline(0, color="#374151", linewidth=0.9)
     for yi, tv, rv, mdd in zip(y, tot_vals, rnd_vals, summary_df["最大回撤%"]):
@@ -826,9 +837,9 @@ def _plot_strategy_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
             ha2 = "left" if rv >= 0 else "right"
             ax2.text(rv + (2.5 if rv >= 0 else -2.5), yi - h / 2, f"{rv:+.1f}%", va="center", ha=ha2, fontsize=7.6, color="#065F46")
     ax2.set_xlabel("3年组合累计收益率 (%)")
-    ax2.set_title("真实账户 3 年累计收益（附 15 次随机同日选股稳健校验）", fontsize=11.5, pad=10)
-    lo_x = min(np.nanmin(tot_vals), np.nanmin(rnd_vals)) - 58
-    hi_x = max(np.nanmax(tot_vals), np.nanmax(rnd_vals)) + 72
+    ax2.set_title("模拟账户 3 年累计收益（附 15 次随机同日选股稳健校验）", fontsize=11.5, pad=10)
+    lo_x = min(np.nanmin(tot_vals), np.nanmin(rnd_vals)) - 104
+    hi_x = max(np.nanmax(tot_vals), np.nanmax(rnd_vals)) + 104
     ax2.set_xlim(lo_x, hi_x)
     ax2.legend(loc="upper right", fontsize=8.5, frameon=True, framealpha=0.95)
     ax2.grid(True, axis="x", linestyle="--", alpha=0.35)
@@ -839,7 +850,7 @@ def _plot_strategy_bars(summary_df: pd.DataFrame, out_path: Path) -> None:
 
 
 def _plot_exit_ablation(ablation_df: pd.DataFrame, out_path: Path) -> None:
-    """横向双图对比同一优质买点下 6 种卖法的收益、夏普与大牛捕获能力（零标签重叠）。"""
+    """横向双图对比同一同组买点下 6 种卖法的收益、夏普与大牛捕获能力（零标签重叠）。"""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.2), sharey=True)
     y = np.arange(len(ablation_df))[::-1]
     labels = ablation_df["策略"].tolist()
@@ -853,8 +864,8 @@ def _plot_exit_ablation(ablation_df: pd.DataFrame, out_path: Path) -> None:
     ax1.set_yticks(y)
     ax1.set_yticklabels(labels, fontsize=9.0)
     ax1.set_xlabel("单笔平均净收益 (%)")
-    ax1.set_title("同买点（MA10缩量低吸+共振）6种卖法：逐笔期望与盈亏比", fontsize=11.2, pad=10)
-    ax1.set_xlim(0, max(ev_vals.max() + 3.2, 7.6))
+    ax1.set_title("同买点（MA10缩量低吸+共振）6种卖法 · 逐笔期望与盈亏比", fontsize=11.2, pad=10)
+    ax1.set_xlim(min(0, ev_vals.min()-1), max(ev_vals.max() * 1.9, 7.6))
     ax1.grid(True, axis="x", linestyle="--", alpha=0.35)
 
     tot = ablation_df["组合累计%"].to_numpy(dtype=float)
@@ -873,8 +884,8 @@ def _plot_exit_ablation(ablation_df: pd.DataFrame, out_path: Path) -> None:
             fontsize=8.1,
         )
     ax2.set_xlabel("3年组合累计收益 (%)")
-    ax2.set_title("同买点 6 种卖法：真实账户收益、夏普与大牛捕获权衡", fontsize=11.2, pad=10)
-    ax2.set_xlim(0, max(tot.max() + 108, 222))
+    ax2.set_title("同买点 6 种卖法：模拟账户收益、夏普与大牛捕获权衡", fontsize=11.2, pad=10)
+    ax2.set_xlim(min(0, tot.min()-2), max(tot.max() + 108, 222))
     ax2.grid(True, axis="x", linestyle="--", alpha=0.35)
 
     fig.tight_layout()
@@ -912,7 +923,7 @@ def _plot_regime_and_yearly(
     ax1.set_xticklabels(breadth_df["当日全市场企稳数"].tolist(), fontsize=8.8)
     ax1.set_ylabel("单笔期望净收益 (%)")
     ax1.set_ylim(min(ev.min() - 2.0, -4.0), max(ev.max() + 2.4, 8.6))
-    ax1.set_title("情绪共振机制（全样本无大盘开关）：单日热点企稳家数 vs 收益", fontsize=10.8, pad=10)
+    ax1.set_title("情绪共振机制（全样本无大盘开关）：S3 已平仓样本按企稳家数分组", fontsize=10.8, pad=10)
     ax1.grid(True, axis="y", linestyle="--", alpha=0.35)
 
     ax1_r = ax1.twinx()
@@ -929,7 +940,7 @@ def _plot_regime_and_yearly(
             bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.82),
         )
     ax1_r.set_ylabel("单笔胜率 (%)", color="#1D4ED8")
-    ax1_r.set_ylim(20, 72)
+    ax1_r.set_ylim(0, 110)
 
     # 右图：分年度收益对比（2024 / 2025 / 2026）
     pick_names = [
@@ -967,13 +978,39 @@ def _plot_regime_and_yearly(
     ax2.set_xticklabels(short_labels, fontsize=8.8)
     ax2.set_ylabel("年度收益率 (%)")
     hs26 = hs300_ann.get(2026, 0.0) * 100.0
-    ax2.set_title(f"分年度实盘表现：牛熊切换（2026沪深300 {hs26:+.1f}%）下的抗跌力", fontsize=10.8, pad=10)
-    ax2.set_ylim(-95, 82)
+    ax2.set_title(f"分年度模拟表现：牛熊切换（2026沪深300 {hs26:+.1f}%）下的抗跌力", fontsize=10.8, pad=10)
+    ax2.set_ylim(-110, max(100, np.max(list(data_by_yr.values()))+16))
     ax2.legend(loc="lower right", fontsize=8.5, frameon=True)
     ax2.grid(True, axis="y", linestyle="--", alpha=0.35)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=160)
+    plt.close(fig)
+
+
+def _plot_consecutive(stress: pd.DataFrame, out_path: Path) -> None:
+    """按起点展示重开账户的 12 个月收益及对应区间最大回撤。"""
+    part = stress[(stress.区间 == "12个月") & (stress.费率倍数 == 1)]
+    if part.empty:
+        return
+    fig, axes = plt.subplots(2, 1, figsize=(12.6, 7.2), sharex=True, height_ratios=[1.4, 1])
+    colors = ["#728093", "#007777", "#3073bf", "#ac7930", "#986ea5", "#b24230"]
+    for (name, g), color in zip(part.groupby("策略", sort=False), colors):
+        x = np.arange(len(g))
+        for ax, key in zip(axes, ["累计收益", "最大回撤"]):
+            ax.plot(x, 100*g[key], color=color, marker="o", ms=3, lw=1.8, label=name[3:])
+    axes[0].axhline(0, color="#657380", lw=.9)
+    axes[0].set_ylabel("累计收益 (%)")
+    axes[0].legend(loc="lower center", bbox_to_anchor=(.5, 1.01), ncol=3, frameon=False)
+    axes[1].set_ylabel("最大回撤 (%)")
+    axes[1].set_xticks(x[::2], g.开始.str[:7].iloc[::2], rotation=25)
+    axes[1].set_xlabel("独立建仓月份  ·  窗口互相重叠  ·  末月截至缓存最后交易日")
+    for ax in axes:
+        ax.grid(axis="y", alpha=.25)
+        ax.spines[["top", "right"]].set_visible(False)
+    fig.suptitle("连续二板  |  不同起点的十二个月持有结果", fontsize=16)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
     plt.close(fig)
 
 
@@ -1013,7 +1050,13 @@ def run_wave2_backtest_suite(
         _, lr = classify_board(str(sym))
         stock_arrays[str(sym)] = _prepare_stock_arrays(grp, lr)
 
-    # 预匹配事件索引
+    sessions = hs300["date"].tolist()
+    next_session = dict(zip(sessions, sessions[1:]))
+    stock_days = set(trading_dates)
+    if not stock_days:
+        raise ValueError("没有可用交易日")
+    # 旧缓存允许涨停价下方一分钱。仅保留两次收盘都达到理论价格的事件。
+
     ev_items: list[tuple[pd.Series, dict[str, Any], int]] = []
     for _, ev in events.iterrows():
         sym = str(ev["symbol"])
@@ -1023,9 +1066,12 @@ def run_wave2_backtest_suite(
         t = arr["date_to_idx"].get(str(ev["trigger_date"]))
         if t is None:
             continue
+        first = arr["date_to_idx"].get(str(ev["first_zt_date"]))
+        if first is None or not (arr["is_zt_close"][first] and arr["is_zt_close"][t]):
+            continue
         ev_items.append((ev, arr, t))
 
-    # 严格零未来函数计算“每日收盘全市场 MA10 缩量企稳热点股家数”（仅用 <= sig_date 收盘数据）
+    # 严格收盘计算“每日收盘全市场 MA10 缩量企稳热点股家数”（仅用 <= sig_date 收盘数据）
     close_breadth: dict[str, int] = {}
     for ev, arr, t in ev_items:
         s_u = signal_ma10_shrink_lowbuy(arr, t, ev, structural_filter=False)
@@ -1042,10 +1088,14 @@ def run_wave2_backtest_suite(
         min_breadth: int = 0,
         gap_cap: float | None = 0.03,
         sl: float = hard_stop,
+        take_profit: float = .30,
+        consecutive: bool = False,
         compute_rnd: bool = True,
     ) -> tuple[list[TradeRecord], pd.Series, dict[str, Any], float | None]:
         trades: list[TradeRecord] = []
         for ev, arr, t in ev_items:
+            if consecutive and ev["gap_days"] != 1:
+                continue
             s_idx = sig_fn(arr, t, ev)
             if s_idx is None:
                 continue
@@ -1057,21 +1107,25 @@ def run_wave2_backtest_suite(
             if min_breadth > 0 and close_breadth.get(sig_date, 0) < min_breadth:
                 continue
 
-            entry_idx = s_idx + 1
-            if entry_idx >= arr["n"] or arr["unbuyable_open"][entry_idx]:
+            ent_dt = next_session.get(sig_date)
+            if ent_dt not in stock_days:
                 continue
-            if gap_cap is not None:
-                open_gap = float(arr["ao"][entry_idx]) / float(arr["ac"][s_idx]) - 1.0
-                if open_gap > gap_cap:
-                    continue
-
-            sim = simulate_exit_from_entry(arr, entry_idx, exit_mode=exit_mode, hard_stop=sl)
+            entry_idx = arr["date_to_idx"].get(ent_dt)
+            # 拒单也保留候选及顺序。竞价结果只影响该笔是否成交。
+            missing = entry_idx is None
+            ref = arr["reference"][entry_idx] if not missing else arr["raw_close"][s_idx]
+            limit = np.floor(ref * (1 + (gap_cap if gap_cap is not None else arr["ratio"])) * 100
+                             + (1e-8 if gap_cap is not None else .50000001)) / 100
+            sim = None if missing else simulate_exit_from_entry(
+                arr, entry_idx, exit_mode=exit_mode, hard_stop=sl, take_profit=take_profit
+            )
             if sim is None:
-                continue
-
+                sim = dict(exit_idx=None, net_return=np.nan, peak_return=np.nan,
+                           eff_exit_price=None, exit_reason="拒单", partial_exit_date=None,
+                           partial_exit_frac=0., partial_realized_ratio=0.)
             exit_idx = sim["exit_idx"]
-            ent_dt = str(arr["dates"][entry_idx])
-            ext_dt = str(arr["dates"][exit_idx])
+            ext_dt = str(arr["dates"][exit_idx]) if exit_idx is not None else None
+            last = exit_idx if exit_idx is not None else arr["n"] - 1
             trades.append(
                 TradeRecord(
                     strategy=name,
@@ -1084,11 +1138,13 @@ def run_wave2_backtest_suite(
                     signal_date=sig_date,
                     entry_date=ent_dt,
                     exit_date=ext_dt,
-                    entry_price=float(arr["ao"][entry_idx]),
+                    entry_price=np.nan if missing else float(arr["ao"][entry_idx]),
+                    order_limit=limit,
+                    rejected="缺少开盘" if sim["exit_reason"] == "拒单" else "",
                     exit_price=sim["eff_exit_price"],
                     net_return=sim["net_return"],
                     peak_return=sim["peak_return"],
-                    hold_days=int(exit_idx - entry_idx),
+                    hold_days=0 if missing else int(last - entry_idx),
                     exit_reason=sim["exit_reason"],
                     trigger_year=int(str(ev["trigger_date"])[:4]),
                     entry_year=int(ent_dt[:4]),
@@ -1123,183 +1179,149 @@ def run_wave2_backtest_suite(
         dict(name="S7_MA10低吸+共振+固定+30%", sig_fn=signal_ma10_shrink_lowbuy, exit_mode="fixed_tp30", use_hs_ma20=True, min_breadth=4, gap_cap=0.03),
     ]
 
-    main_rows: list[dict[str, Any]] = []
-    nav_map: dict[str, pd.Series] = {}
-    all_trades_map: dict[str, list[TradeRecord]] = {}
+    nav_map, main_rows, periods, ledgers, all_orders = {}, [], [], [], []
+    split_day = "2025-07-01"
+    checks = []
+    calendar = pd.DatetimeIndex(trading_dates).to_period("M")
+    starts = np.flatnonzero(~calendar.duplicated())
+    starts = [i for i in starts if calendar[i]+11 <= calendar[-1]]
+
+
+    def evaluate(spec, *, detail=False):
+        trades, nav, pm, rnd = _run_strategy(**spec)
+        name = spec["name"]
+        row = _summarize_trades(name, trades, pm, rnd_median_tot=rnd)
+        if detail:
+            nav_map[name] = nav
+            ledgers.extend(asdict(t) for t in pm["fills"])
+            all_orders.extend(dict(strategy=name, **o) for o in pm["orders"])
+            if name.startswith("S5_"):
+                pd.DataFrame([dict(symbol=t.symbol, name=t.name, signal=t.signal_date,
+                                   auction=t.entry_date, score=t.rank_score) for t in trades]).to_csv(
+                    out_root / "wave2_candidates.csv", index=False)
+        if spec.get("consecutive"):
+            for multiplier in (1., 2.):
+                for i in [None, *starts]:
+                    dates = trading_dates if i is None else trading_dates[i:calendar.searchsorted(calendar[i]+12)]
+                    subset = [t for t in trades if dates[0] <= t.entry_date <= dates[-1]]
+                    _, replay = simulate_portfolio_curve(
+                        subset, stock_arrays, dates, max_positions=max_positions, cost_multiplier=multiplier
+                    )
+                    checks.append(dict(策略=name, 区间="全程" if i is None else "12个月",
+                                       费率倍数=multiplier, 开始=dates[0], 结束=dates[-1],
+                                       买入=replay["executed_trades"], 累计收益=replay["total_return"],
+                                       最大回撤=replay["max_drawdown"]))
+        # 两段各自从空仓重开，截点前仍持有的仓位沿用当日收盘估值。
+        for tag, dates in [("前段", [d for d in trading_dates if d < split_day]),
+                           ("后段", [d for d in trading_dates if d >= split_day])]:
+            if not dates:
+                continue
+            subset = [t for t in trades if dates[0] <= t.entry_date <= dates[-1]]
+            _, metrics = simulate_portfolio_curve(subset, stock_arrays, dates, max_positions=max_positions)
+            row[tag+"累计%"] = round(metrics["total_return"] * 100, 2)
+            periods.append(dict(策略=name, 时段=tag, 开始=dates[0], 结束=dates[-1],
+                                买入=metrics["executed_trades"], 累计收益=metrics["total_return"],
+                                最大回撤=metrics["max_drawdown"]))
+        return row
 
     for spec in strategy_specs:
-        tr_list, nav, pm, rnd_m = _run_strategy(**spec)
-        main_rows.append(_summarize_trades(spec["name"], tr_list, pm, rnd_median_tot=rnd_m))
-        nav_map[spec["name"]] = nav
-        all_trades_map[spec["name"]] = tr_list
-
-    summary_df = pd.DataFrame(main_rows)
-
-    # 2. 卖法消融对比（固定优质买点：MA10缩量低吸 + 大盘MA20 + 情绪共振>=4，对比 6 种卖法）
-    exit_specs = [
-        ("固定止损-12%/止盈+30%", "fixed_tp30"),
-        ("分批锁利(半仓+30%+半仓追踪)", "partial_tp30_runner"),
-        ("两段式追踪(MA10->MA5/15%)", "two_stage"),
-        ("峰顶回撤15%移动止盈", "trail15"),
-        ("硬止损-12%+固定持有30日", "fixed_hold30"),
-        ("硬止损-12%+全程破MA10", "ma10_only"),
-    ]
-    ablation_rows: list[dict[str, Any]] = []
-    for ex_label, ex_mode in exit_specs:
-        tr_l, _, pm, rnd_m = _run_strategy(
-            ex_label,
-            signal_ma10_shrink_lowbuy,
-            ex_mode,
-            use_hs_ma20=True,
-            min_breadth=4,
-            gap_cap=0.03,
-        )
-        ablation_rows.append(_summarize_trades(ex_label, tr_l, pm, rnd_median_tot=rnd_m))
-    ablation_df = pd.DataFrame(ablation_rows)
-
-    # 3. 情绪共振广度分层诊断（在 S3 无择时 MA10 低吸全集上按当日收盘企稳家数分组）
-    s3_trades = all_trades_map["S3_MA10缩量低吸_无择时"]
-    b_rows = []
-    for lbl, lo_b, hi_b in [
-        ("1只(孤立)", 1, 1),
-        ("2~3只(偏冷)", 2, 3),
-        ("4~6只(温和共振)", 4, 6),
-        ("7~12只(强共振)", 7, 12),
-        (">=13只(情绪高潮)", 13, 9999),
+        main_rows.append(evaluate(spec, detail=True))
+    summary = pd.DataFrame(main_rows)
+    base = dict(sig_fn=signal_ma10_shrink_lowbuy, use_hs_ma20=True, min_breadth=4)
+    exits = [("固定止盈30%", "fixed_tp30"), ("分批止盈", "partial_tp30_runner"),
+             ("两段追踪", "two_stage"), ("高点回撤15%", "trail15"),
+             ("持有30日", "fixed_hold30"), ("跌破MA10", "ma10_only")]
+    ablation = pd.DataFrame([evaluate(dict(base, name=label, exit_mode=mode)) for label, mode in exits])
+    combos = [dict(base, name=f"连板 止损{sl}% 止盈{tp}%", consecutive=True, sl=-sl/100,
+                   take_profit=tp/100, exit_mode="fixed_tp30")
+              for sl, tp in [(8,20), (10,25), (12,30), (12,40), (15,50)]]
+    combos.append(dict(base, name="连板 止损12% 分批30%", consecutive=True, sl=-.12,
+                       exit_mode="partial_tp30_runner"))
+    gap = pd.DataFrame([evaluate(spec, detail=True) for spec in combos])
+    stress = pd.DataFrame(checks)
+    summary_checks = []
+    for (label, mult), g in stress.groupby(["策略","费率倍数"], sort=False):
+        w = g[g.区间 == "12个月"]
+        full = g[g.区间 == "全程"].iloc[0]
+        summary_checks.append(dict(策略=label, 费率倍数=mult, 全程收益=f"{full.累计收益:.2%}",
+                                   窗口=len(w), 正收益=int((w.累计收益>0).sum()),
+                                   中位收益=f"{w.累计收益.median():.2%}",
+                                   最差收益=f"{w.累计收益.min():.2%}",
+                                   最深回撤=f"{w.最大回撤.min():.2%}"))
+    fills = pd.DataFrame(ledgers, columns=TradeRecord.__dataclass_fields__)
+    flagship = fills[fills.strategy.astype(str).str.startswith("S5_")]
+    best = flagship.dropna(subset=["exit_date"]).sort_values("net_return", ascending=False).head(15)
+    cols = ["code", "name", "entry_date", "exit_date", "shares", "net_return", "exit_reason"]
+    top = best[cols].copy()
+    top["net_return"] = top.net_return.map(lambda r: f"{r:+.2%}")
+    top.columns = ["代码", "股票", "买入", "平仓", "买入股数", "净收益", "退出原因"]
+    s3 = fills[fills.strategy.astype(str).str.startswith("S3_") & fills.exit_date.notna()]
+    breadth_rows = []
+    breadth_values = s3.signal_date.map(close_breadth)
+    for label, low, high in [("1",1,1), ("2~3",2,3), ("4~6",4,6), ("7~12",7,12), ("≥13",13,np.inf)]:
+        vals = s3.loc[breadth_values.between(low, high), "net_return"]
+        breadth_rows.append(dict(当日全市场企稳数=label, 笔数=len(vals),
+                                 **{"单笔胜率%": (vals>0).mean()*100, "单笔期望%": vals.mean()*100}))
+    breadth = pd.DataFrame(breadth_rows)
+    for suffix, table in [
+        ("stress", stress), ("strategy_summary", summary), ("exit_ablation", ablation), ("period_split", pd.DataFrame(periods)),
+        ("consecutive", gap), ("best_strategy_trades", flagship), ("all_fills", fills),
+        ("orders", pd.DataFrame(all_orders)), ("breadth_resonance", breadth),
+        ("nav", pd.DataFrame(nav_map).rename_axis("date").reset_index()),
     ]:
-        sub_r = np.array([t.net_return for t in s3_trades if lo_b <= close_breadth.get(t.signal_date, 0) <= hi_b])
-        if len(sub_r) > 0:
-            b_rows.append(
-                {
-                    "当日全市场企稳数": lbl,
-                    "笔数": len(sub_r),
-                    "单笔胜率%": round(float((sub_r > 0).mean()) * 100.0, 1),
-                    "单笔期望%": round(float(sub_r.mean()) * 100.0, 2),
-                }
-            )
-    breadth_df = pd.DataFrame(b_rows)
+        table.to_csv(out_root / f"wave2_{suffix}.csv", index=False)
 
-    # 4. 连续二板 (gap=1) vs 5日内非连续两板 (gap=2~4) 在核心策略 S5 上的对照
-    flagship_name = "S5_MA10低吸+共振+分批止盈"
-    flagship_trades = all_trades_map[flagship_name]
-    gap_split_rows = []
-    for label, cond in [
-        ("全部5日两板 (gap=1~4)", lambda t: True),
-        ("连续二板 (gap=1)", lambda t: t.gap_days == 1),
-        ("5日内非连续两板 (gap=2~4)", lambda t: t.gap_days >= 2),
-    ]:
-        sub_tr = [t for t in flagship_trades if cond(t)]
-        _, pm_sub = simulate_portfolio_curve(sub_tr, stock_arrays, trading_dates, max_positions=max_positions)
-        rnd_sub = compute_random_order_median_return(sub_tr, stock_arrays, trading_dates, max_positions=max_positions)
-        gap_split_rows.append(_summarize_trades(label, sub_tr, pm_sub, rnd_median_tot=rnd_sub))
-    gap_split_df = pd.DataFrame(gap_split_rows)
+    _plot_consecutive(stress, charts_dir / "wave2_consecutive.png")
+    _plot_equity_curves({k: v for k,v in nav_map.items() if k.startswith("S")}, hs300_nav,
+                        charts_dir / "wave2_portfolio_equity.png", max_positions)
+    if summary["平仓"].min() and ablation["平仓"].min():
+        _plot_strategy_bars(summary, charts_dir / "wave2_strategy_metrics.png")
+        _plot_exit_ablation(ablation, charts_dir / "wave2_exit_ablation.png")
+    if breadth["笔数"].min():
+        _plot_regime_and_yearly(breadth, summary, hs300_ann, charts_dir / "wave2_regime_and_yearly.png")
 
-    # 5. 前半期 (2024~2025H1) vs 后半期 (2025H2~2026，含 2026 熊市) 跨周期检验
-    oos_rows = []
-    for s_name in summary_df["策略"]:
-        trs = all_trades_map[s_name]
-        is_tr = [t for t in trs if t.entry_date <= "2025-06-30"]
-        oos_tr = [t for t in trs if t.entry_date > "2025-06-30"]
-        is_r = np.array([t.net_return for t in is_tr]) if is_tr else np.array([np.nan])
-        oos_r = np.array([t.net_return for t in oos_tr]) if oos_tr else np.array([np.nan])
-        oos_rows.append(
-            {
-                "策略": s_name,
-                "前半期笔数(24~25H1)": len(is_tr),
-                "前半期单笔期望%": round(float(np.nanmean(is_r)) * 100, 2),
-                "前半期胜率%": round(float(np.nanmean(is_r > 0)) * 100, 1) if is_tr else np.nan,
-                "后半期笔数(25H2~26)": len(oos_tr),
-                "后半期单笔期望%": round(float(np.nanmean(oos_r)) * 100, 2),
-                "后半期胜率%": round(float(np.nanmean(oos_r > 0)) * 100, 1) if oos_tr else np.nan,
-            }
-        )
-    oos_df = pd.DataFrame(oos_rows)
-
-    # 6. 保存 CSV 明细
-    summary_df.to_csv(out_root / "wave2_strategy_summary.csv", index=False)
-    ablation_df.to_csv(out_root / "wave2_exit_ablation.csv", index=False)
-    oos_df.to_csv(out_root / "wave2_period_split.csv", index=False)
-    breadth_df.to_csv(out_root / "wave2_breadth_resonance.csv", index=False)
-    flagship_df = pd.DataFrame([t.__dict__ for t in flagship_trades])
-    flagship_df.to_csv(out_root / "wave2_best_strategy_trades.csv", index=False)
-
-    # 7. 渲染 4 张无重叠高清中文图表
-    _plot_equity_curves(nav_map, hs300_nav, charts_dir / "wave2_portfolio_equity.png", max_positions)
-    _plot_strategy_bars(summary_df, charts_dir / "wave2_strategy_metrics.png")
-    _plot_exit_ablation(ablation_df, charts_dir / "wave2_exit_ablation.png")
-    _plot_regime_and_yearly(breadth_df, summary_df, hs300_ann, charts_dir / "wave2_regime_and_yearly.png")
-
-    # Top 15 实盘捕获大牛交易明细（S5 分批锁利+追踪）
-    top_tr_disp = pd.DataFrame()
-    if not flagship_df.empty:
-        top15 = flagship_df.sort_values("net_return", ascending=False).head(15)
-        top_tr_disp = pd.DataFrame(
-            {
-                "代码": top15["code"],
-                "名称": top15["name"],
-                "触发日": top15["trigger_date"],
-                "两板间隔": top15["gap_days"].map(lambda g: "连板" if g == 1 else f"隔{g}日"),
-                "低吸买入日": top15["entry_date"],
-                "首半仓锁利日": top15["partial_exit_date"].fillna("-"),
-                "清仓日": top15["exit_date"],
-                "持股日": top15["hold_days"],
-                "最高浮盈": top15["peak_return"].map(lambda v: f"+{v*100:.1f}%"),
-                "实盘净收益": top15["net_return"].map(lambda v: f"{v*100:+.1f}%"),
-                "终局离场": top15["exit_reason"],
-            }
-        )
-
-    hs300_tot = float(hs300_nav.iloc[-1] / hs300_nav.iloc[0] - 1.0) * 100.0 if len(hs300_nav) > 1 else np.nan
-    hs300_mdd = float((hs300_nav / hs300_nav.cummax() - 1.0).min()) * 100.0 if len(hs300_nav) > 1 else np.nan
-
+    show = ["策略","候选","委托","模拟买入","平仓","未平仓","单笔胜率%","单笔期望%",
+            "组合累计%","最大回撤%","随机排序中位%","前段累计%","后段累计%"]
+    def table_view(df):
+        return _df_to_md(df[[c for c in show if c in df]])
+    stale = fills[fills.exit_date.isna() & (fills.mark_date != trading_dates[-1])]
+    warning = "主策略及连板对照的期末持仓均有末日行情。"
+    if len(stale):
+        warning = ("**缺失行情警告**　以下持仓仅按旧价暂估，资金与仓位继续冻结。"
+                   "未核实停牌或退市处置，相关组合收益不可直接采用。\n\n"
+                   + _df_to_md(stale[["strategy","symbol","name","entry_date","mark_date"]]))
     lines = [
-        "# “5 日两板”二波缩量低吸 + 大盘/情绪共振 + 分批止盈 实盘级回测报告",
-        "",
-        "## 严苛实盘回测口径（杜绝一切纸上富贵与未来函数）",
-        "- **标的池**：近 3 年全市场 `5,098` 只非 ST 沪深 A 股捕获的全部 `6,221` 条「5 个交易日内 ≥ 2 次涨停」独立事件（包含连板 `gap=1` 与间隔 `2~4` 日两板）。",
-        "- **严格零未来函数**：个股缩量回踩、沪深 300 趋势（`收盘 > MA20`）、当日全市场热点企稳家数（情绪共振）**全部严格使用 `t_sig` 当日收盘前数据**；买入在 `t_sig+1` 日开盘执行，开盘一字涨停跳过，低吸策略采用 9:25 集合竞价限价单（高开 > +3% 不追买）；严格 T+1，一字跌停顺延开板卖出。",
-        "- **交易成本与盯市**：双边手续费 + 印花税 + 滑点合计 **`21 bps`**；分批止盈首半仓成交当日即时回流现金计息（年化 1.5%），剩余半仓按实时收盘价盯市。",
-        f"- **基准对比**：初始资金 **¥1,000,000**，最多同时持有 **`{max_positions}` 只**等权仓位；同期沪深 300 累计 `{hs300_tot:+.2f}%`（最大回撤 `{hs300_mdd:.2f}%`，2024 `{hs300_ann.get(2024,0)*100:+.1f}%` / 2025 `{hs300_ann.get(2025,0)*100:+.1f}%` / 2026 `{hs300_ann.get(2026,0)*100:+.1f}%`）。",
-        "- **防排序运气检验**：每个策略均额外执行 **15 次同日多信号随机打乱排序** 回测并展示中位数（`随机排序中位%`），确保组合超额并非依赖个股代码顺序。",
-        "",
-        "## 一、全套策略递进对照：从“追高亏 98%”到“低吸+共振+分批止盈”",
-        "",
-        _df_to_md(summary_df),
-        "",
-        "![真实账户资金曲线对比](charts/wave2_portfolio_equity.png)",
-        "",
-        "![逐笔期望与组合收益稳健校验](charts/wave2_strategy_metrics.png)",
-        "",
-        "## 二、关键机理发现：为什么“选对买点”还不够，必须配“情绪共振 + 大盘开关”？",
-        "",
-        "1. **买点范式革命（追阳线 vs 缩量潜伏）**：等大阳线反攻次日再追（`S1`），已透支一截涨幅且叠加上方套牢盘，单笔与组合均亏损；改为在回调缩量（`<=0.60x`）且走势平静（`-4.5%~+3%`）时贴近 `MA10` 潜伏低吸（`S3`），单笔期望直接由 `-3.56%` 跃升至正期望。",
-        "2. **固定槽位“亏钱换槽陷阱”与情绪共振**：无择时（`S3`）在熊市/退潮期止损快（迅速换槽继续亏），而在大行情爆发日单日 15+ 信号同时出现时 5 槽瞬间满仓踏空。按 `t_sig` 收盘全市场热点企稳家数统计可见明显共振效应：",
-        "",
-        _df_to_md(breadth_df),
-        "",
-        "![情绪共振机制与分年度收益对照](charts/wave2_regime_and_yearly.png)",
-        "",
-        "## 三、卖法消融实验（固定优质买点 `MA10缩量低吸 + 大盘MA20 + 情绪共振>=4`，对比 6 种卖法）",
-        "",
-        _df_to_md(ablation_df),
-        "",
-        "![6种卖法消融对比](charts/wave2_exit_ablation.png)",
-        "",
-        "## 四、前半期 (`2024~2025H1`) vs 后半期 (`2025H2~2026`，含 2026 熊市) 跨周期检验",
-        "",
-        _df_to_md(oos_df),
-        "",
-        f"## 五、旗舰策略（`{flagship_name}`）按“连续二板 vs 5日内非连续两板”拆解",
-        "",
-        _df_to_md(gap_split_df),
-        "",
-        f"## 六、`{flagship_name}` 实盘捕获 Top 15 大牛交易明细",
-        "",
-        _df_to_md(top_tr_disp),
-        "",
-        "> **免责声明**：本报告为历史行情量化回测研究，不构成任何投资建议。热点题材股波动剧烈，历史上有效的大盘择时与止损纪律在极端流动性冲击下仍可能产生较大滑点与回撤。",
+        "# 二波回测复核版", "",
+        f"{trading_dates[0]} 至 {trading_dates[-1]}，100 万元，最多持有 {max_positions} 只。"
+        f"原事件 {len(events)} 条，匹配日线且两板均达到理论涨停价 {len(ev_items)} 条。"
+        f"沪深 300 同期 {hs300_nav.iloc[-1]/hs300_nav.iloc[0]-1:+.2%}。", "",
+        "买入和委托按笔计，候选包括竞价未成交与无空位的信号。单笔统计只含已平仓交易，组合净值含未平仓估值。"
+        "前后段以 2025-07-01 为界分别空仓起步，信号保留预热数据。"
+        "随机排序列为 15 次打乱同日候选的累计收益中位数。", "",
+        "## 八种策略", "", table_view(summary), "", warning, "",
+        "![净值与回撤](charts/wave2_portfolio_equity.png)", "",
+        "## 连续二板，MA10 缩量低吸，沪深 300 高于 MA20，企稳至少四只", "",
+        table_view(gap), "", "组合及参数在已看过的样本上比较。不同卖法会改变后续空位，实际买入股票也会改变。", "",
+        "## 连板策略的起点与成本敏感性", "",
+        "每月首个交易日独立重开，持有十二个自然月，最后一个月截至行情末日。"
+        "窗口高度重叠。费率倍数 2 表示买卖合计 42 个基点。", "",
+        _df_to_md(pd.DataFrame(summary_checks)), "", "[逐窗口结果](wave2_stress.csv)", "",
+        "![按起点比较](charts/wave2_consecutive.png)" if starts else "", "",
+        "## 全部两板的退出对照", "", table_view(ablation), "",
+        "## S5 账户涨幅前十五的已平仓交易", "", _df_to_md(top) if len(top) else "暂无平仓交易。", "",
+        "[S5 候选](wave2_candidates.csv) · [S5 成交](wave2_best_strategy_trades.csv) · "
+        "[委托](wave2_orders.csv) · [主策略与连板成交](wave2_all_fills.csv) · [净值](wave2_nav.csv) · "
+        "[分段](wave2_period_split.csv) · [连板汇总](wave2_consecutive.csv)", "",
+        "## 执行假设与限制", "",
+        "- 收盘确认，次日竞价前按现金、空位、排序和申报限价确定数量。不递补拒单，不使用同次卖出回款。"
+        "低吸限价为参考价上浮 3% 后向下取分，追涨对照用涨停价预留。涨停开盘不买，跌停开盘不卖。",
+        "- 买入日收盘可发卖出信号，下一交易日开盘起尝试。到期也须等待可成交开盘。"
+        "买入按 100 股取整，科创板至少 200 股。分批按入场股数取整，不足两笔时首次止盈全部卖出。",
+        "- 以原价定量，持有收益用复权价格近似。买 8、卖 13 个基点，现金年息 1.5%，按 252 个交易日折算。"
+        "未建模最低佣金、公司行动后股数变化、委托排队、成交容量和冲击成本。",
+        "- 末日未平仓按最近收盘估值，见 mark_date。个股停牌或行情缺失时沿用上次估值。"
+        "股票池按扫描时活跃状态筛选，历史 ST、退市和除权参考价仍需独立核对。历史结果仅用于研究。", "",
     ]
-
-    report_path = out_root / "report_wave2_backtest.md"
-    report_path.write_text("\n".join(lines), encoding="utf-8")
-    return report_path
+    report = out_root / "report_wave2_backtest.md"
+    report.write_text("\n".join(lines), encoding="utf-8")
+    return report

@@ -101,19 +101,38 @@ def _prepare_features(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out["log_amount_yi_t"] = np.log1p(out["amount_yi_t"].clip(lower=0))
     out["log_float_cap_yi_t"] = np.log1p(out["est_float_cap_yi_t"].clip(lower=0))
-    # 极端异常值缩尾（1% ~ 99%），防止个别极端值干扰线性模型
-    for col in (
-        "ret_pre_20d",
-        "ret_pre_60d",
-        "ret_pre_120d",
-        "dist_from_low_250d",
-        "turnover_ratio_20d",
-        "vol_ratio_5d_20d",
-    ):
-        if col in out.columns and out[col].notna().sum() >= 20:
-            lo, hi = out[col].quantile([0.01, 0.99])
-            out[col] = out[col].clip(lower=lo, upper=hi)
     return out
+
+
+def _temporal_split(df, target_col, horizon, cut, data_end=None):
+    """标签截止日严格早于首个测试日。老缓存使用剩余工作日上界。"""
+    cut = pd.Timestamp(cut)
+    when = pd.to_datetime(df["trigger_date"])
+    full = (df.fwd_days >= horizon) & df[target_col].notna()
+    end_col = f"end_{horizon}d"
+    if end_col in df:
+        end = pd.to_datetime(df[end_col], errors="coerce")
+        known = (end < cut) & (end > when)
+        full &= end.notna() & (end > when)
+        if data_end is not None:
+            full &= end <= pd.Timestamp(data_end)
+    elif data_end is not None:
+        # 停牌只会减少个股未来的可用行数。按周一至周五全算，避免低估跨界窗口。
+        if pd.Timestamp(data_end) < when.max():
+            raise ValueError("快照日期早于最新事件")
+        known = df.fwd_days >= horizon + len(pd.bdate_range(cut, data_end))
+    else:
+        raise ValueError(f"缺少 {end_col}，旧缓存请提供 scan_meta.json 的 scan_end")
+    train = df[full & (when < cut) & known].copy()
+    test = df[full & (when >= cut)].copy()
+    # 只在训练集上拟合极值边界，不改变原始事件表。
+    for col in ("ret_pre_20d", "ret_pre_60d", "ret_pre_120d", "dist_from_low_250d",
+                "turnover_ratio_20d", "vol_ratio_5d_20d"):
+        if col in train and train[col].count() >= 20:
+            lo, hi = train[col].quantile([.01, .99])
+            train[col] = train[col].clip(lo, hi)
+            test[col] = test[col].clip(lo, hi)
+    return train, test
 
 
 def _summarize_group(sub: pd.DataFrame, *, gain_col: str = "max_gain_250d") -> dict[str, Any]:
@@ -121,7 +140,7 @@ def _summarize_group(sub: pd.DataFrame, *, gain_col: str = "max_gain_250d") -> d
     if n == 0:
         return {"样本数": 0}
     g = sub[gain_col].dropna()
-    g60 = sub["max_gain_60d"].dropna()
+    g60 = sub.loc[sub.fwd_days >= 60, "max_gain_60d"].dropna()
     sim = sub["tradable_sim_ret"].dropna()
     return {
         "样本数": n,
@@ -162,6 +181,7 @@ def _train_time_split_model(
     target_name: str,
     min_fwd_days: int = 120,
     train_ratio: float = 0.65,
+    data_end: str | None = None,
 ) -> ModelEvaluation | None:
     """严格按触发日期先后切分训练集与样本外测试集，评估走势预测模型。"""
     work = df[(df["fwd_days"] >= min_fwd_days) & df[target_col].notna()].copy()
@@ -170,8 +190,13 @@ def _train_time_split_model(
 
     work = work.sort_values("trigger_date").reset_index(drop=True)
     split_idx = int(len(work) * train_ratio)
-    train_df = work.iloc[:split_idx].copy()
-    test_df = work.iloc[split_idx:].copy()
+    # 保留原 65% 位置对应的日期用于对照。入模要求完整 60 或 250 日。
+    horizon = 250 if target_col.endswith("_250d") else 60
+    train_df, test_df = _temporal_split(
+        work, target_col, horizon, work.iloc[split_idx]["trigger_date"], data_end
+    )
+    if len(train_df) < 30 or len(test_df) < 5:
+        return None
 
     y_train = train_df[target_col].astype(int).to_numpy()
     y_test = test_df[target_col].astype(int).to_numpy()
@@ -222,15 +247,16 @@ def _train_time_split_model(
 
     q_rows = []
     for q_label, grp in test_eval.groupby("quintile", observed=False):
+        gain = grp.loc[grp.fwd_days >= 250, "max_gain_250d"].dropna()
         q_rows.append(
             {
                 "样本外模型分层": str(q_label),
                 "样本数": len(grp),
                 f"目标命中率({target_name})%": round(float(grp[target_col].mean()) * 100, 2),
-                "翻倍率(>=100%)%": round(float((grp["max_gain_250d"] >= 1.0).mean()) * 100, 2),
-                "3倍率(>=200%)%": round(float((grp["max_gain_250d"] >= 2.0).mean()) * 100, 2),
+                "翻倍率(>=100%)%": round(float((gain >= 1.0).mean()) * 100, 2),
+                "3倍率(>=200%)%": round(float((gain >= 2.0).mean()) * 100, 2),
                 "无后续(<15%)%": round(float((grp["max_gain_60d"] < 0.15).mean()) * 100, 2),
-                "中位最大涨幅%": round(float(grp["max_gain_250d"].median()) * 100, 2),
+                "中位最大涨幅%": round(float(gain.median()) * 100, 2),
                 "可买模拟均收益%": round(float(grp["tradable_sim_ret"].dropna().mean()) * 100, 2),
             }
         )
@@ -268,7 +294,7 @@ def _train_time_split_model(
     )
 
 
-def run_hot_stock_analysis(events_df: pd.DataFrame) -> HotStockAnalysisResult:
+def run_hot_stock_analysis(events_df: pd.DataFrame, *, data_end: str | None = None) -> HotStockAnalysisResult:
     """执行全套“5日两板”热点股后续走势分析、单因子分层与样本外走势建模。"""
     if events_df.empty:
         raise ValueError("事件表为空，无法进行分析")
@@ -280,8 +306,8 @@ def run_hot_stock_analysis(events_df: pd.DataFrame) -> HotStockAnalysisResult:
     # 1. 不同观察期成熟度队列汇总（消除近期右删失偏差！）
     cohorts = [
         ("全量3年触发事件(含近期未走完)", df, "max_gain_all"),
-        ("成熟观察队列(后续>=60交易日)", df[df["fwd_days"] >= 60], "max_gain_250d"),
-        ("核心研究队列(后续>=120交易日/半年+)", df[df["fwd_days"] >= 120], "max_gain_250d"),
+        ("完整60日队列（涨幅按60日）", df[df["fwd_days"] >= 60], "max_gain_60d"),
+        ("完整120日队列（涨幅按120日）", df[df["fwd_days"] >= 120], "max_gain_120d"),
         ("完整一年队列(后续>=250交易日/满1年)", df[df["fwd_days"] >= 250], "max_gain_250d"),
     ]
     cohort_rows = []
@@ -289,16 +315,13 @@ def run_hot_stock_analysis(events_df: pd.DataFrame) -> HotStockAnalysisResult:
         cohort_rows.append({"研究队列": label, **_summarize_group(sub, gain_col=gcol)})
     cohort_summary = pd.DataFrame(cohort_rows)
 
-    mature = df[df["fwd_days"] >= 120].copy()
-    if len(mature) < 50:
-        mature = df[df["fwd_days"] >= 20].copy()
-
+    mature = df[df["fwd_days"] >= 250].copy()
     tier_250d = _tier_table(mature, "outcome_tier_250d")
     tier_60d = _tier_table(df[df["fwd_days"] >= 60], "outcome_tier_60d")
 
     # 2. 分触发年份对比
     yr_rows = []
-    for yr, grp in df[df["fwd_days"] >= 60].groupby("trigger_year"):
+    for yr, grp in mature.groupby("trigger_year"):
         yr_rows.append({"触发年份": int(yr), **_summarize_group(grp, gain_col="max_gain_250d")})
     yearly_summary = pd.DataFrame(yr_rows)
 
@@ -364,7 +387,7 @@ def run_hot_stock_analysis(events_df: pd.DataFrame) -> HotStockAnalysisResult:
         "days_to_peak_250d",
     ]
     top_multibaggers = (
-        df.sort_values("max_gain_250d", ascending=False)
+        mature.sort_values("max_gain_250d", ascending=False)
         .head(20)[top_cols]
         .reset_index(drop=True)
     )
@@ -391,13 +414,13 @@ def run_hot_stock_analysis(events_df: pd.DataFrame) -> HotStockAnalysisResult:
 
     # 5. 严格时间切分样本外预测模型
     model_double = _train_time_split_model(
-        df, target_col="is_2x_250d", target_name="1年内翻倍(>=100%)", min_fwd_days=120
+        df, target_col="is_2x_250d", target_name="1年内翻倍(>=100%)", min_fwd_days=120, data_end=data_end
     )
     model_strong = _train_time_split_model(
-        df, target_col="is_strong_50_250d", target_name="1年内主升(>=50%)", min_fwd_days=120
+        df, target_col="is_strong_50_250d", target_name="1年内主升(>=50%)", min_fwd_days=120, data_end=data_end
     )
     model_trap = _train_time_split_model(
-        df, target_col="no_followup_60d", target_name="60日无后续行情(<15%)", min_fwd_days=60
+        df, target_col="no_followup_60d", target_name="60日无后续行情(<15%)", min_fwd_days=60, data_end=data_end
     )
 
     return HotStockAnalysisResult(

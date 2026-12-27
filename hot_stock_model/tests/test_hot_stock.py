@@ -146,6 +146,8 @@ def test_end_to_end_model_and_report_on_synthetic_events(tmp_path: Path) -> None
             "market_above_ma60": rng.integers(0, 2, n).astype(float),
             "market_ret_20d": rng.uniform(-0.08, 0.10, n),
             "fwd_days": 260,
+            "end_60d": [(d + pd.offsets.BDay(60)).date() for d in dates],
+            "end_250d": [(d + pd.offsets.BDay(250)).date() for d in dates],
             "next_open_gap_pct": rng.uniform(-2.0, 5.0, n),
             "max_gain_10d": max_gain_60 * 0.5,
             "max_gain_20d": max_gain_60 * 0.7,
@@ -338,7 +340,11 @@ def test_wave2_t1_partial_exit_and_portfolio_mtm() -> None:
         max_positions=5,
         cash_annual_rate=0.0,
     )
-    # 投入 1/5 仓位，结束净值应精确等于 1 + 0.2 * net_return
+    # 按限价预留预算，成交股数按整手取整，未使用资金继续留在现金。
     assert metrics["executed_trades"] == 1
-    assert nav.iloc[-1] == pytest.approx(1.0 + 0.2 * res_part["net_return"], rel=1e-4)
+    fill = metrics["fills"][0]
+    qty = int(200_000 * .9992 / arr["limit_up"][entry_idx] / 100) * 100
+    assert fill.shares == qty
+    assert fill.allocation == pytest.approx(qty * opens[entry_idx] / .9992)
+    assert nav.iloc[-1] == pytest.approx(1 + fill.allocation * fill.net_return / 1_000_000)
 

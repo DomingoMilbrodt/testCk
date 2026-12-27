@@ -259,6 +259,8 @@ def build_event_feature_row(
         "market_ret_20d": mkt.get("ret_20d", np.nan),
         # 未来走势标签
         "fwd_days": fwd_days,
+        "end_60d": str(df["date"].iloc[t+60]) if fwd_days >= 60 else None,
+        "end_250d": str(df["date"].iloc[t+250]) if fwd_days >= 250 else None,
         "next_open_gap_pct": next_open_gap_pct,
         "max_gain_10d": max_gain_10d,
         "max_gain_20d": max_gain_20d,

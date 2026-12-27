@@ -146,7 +146,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         return 1
     events_df = pd.read_csv(events_path, dtype={"code": str})
     scan_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    res = run_hot_stock_analysis(events_df)
+    res = run_hot_stock_analysis(events_df, data_end=scan_meta.get("scan_end"))
     report_path = generate_hot_stock_report(res, scan_meta=scan_meta, output_dir=args.output_dir)
     print(f"分析与建模完成！报告路径: {report_path.resolve()}")
     print("\n=== 核心队列汇总 ===")
@@ -234,7 +234,7 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         max_positions=args.max_positions,
     )
-    print(f"二波低吸+两段止盈实盘级回测完成！报告路径: {report_path.resolve()}")
+    print(f"二波低吸+两段止盈模拟回测完成！报告路径: {report_path.resolve()}")
     return 0
 
 
@@ -250,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("analyze", "基于缓存事件执行统计分析、样本外建模并生成报告与图表", _cmd_analyze),
         ("run", "一键执行扫描（自动复用缓存）+ 分析 + 建模 + 出报告", _cmd_run),
         ("big-run-90d", "挖掘后续90交易日大行情股票并解剖达峰前洗盘与见顶买卖规律", _cmd_big_run_90d),
-        ("backtest", "回测二波低吸/回踩转强买法 + 两段式/分批止盈卖法及真实账户资金曲线", _cmd_backtest),
+        ("backtest", "回测二波低吸/回踩转强买法 + 两段式/分批止盈卖法及模拟账户资金曲线", _cmd_backtest),
     ]:
         p = sub.add_parser(cmd_name, help=help_text)
         p.add_argument("--years", type=int, default=3, help="扫描近 N 年（默认 3）")

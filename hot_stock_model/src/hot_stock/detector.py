@@ -44,7 +44,7 @@ def detect_limit_ups(
 
     规则：
     1. 严格使用除权除息后的昨收 `adj_pre_close` 按 A 股四舍五入到分计算理论涨停价；
-    2. 收盘价达到涨停价（允许 0.01 元舍入误差）且收盘价等于当日最高价（封死涨停，排除炸板）；
+    2. 收盘价达到涨停价（仅容忍浮点误差）且收盘价等于当日最高价（封死涨停，排除炸板）；
     3. 若首根 K 线晚于 `ipo_cutoff_date`（近3年上市次新股），跳过其上市前 5 个无涨跌幅限制交易日。
     """
     out = df.copy()
@@ -75,7 +75,7 @@ def detect_limit_ups(
         # 收盘达到涨停价且封死在最高价，同时实际涨幅不低于理论涨停幅度的 96%（避免极低价股 1 分钱误差误判）
         min_pct = (limit_ratio * 100.0) - 0.5
         if (
-            closes[i] >= limit_px - 0.01
+            closes[i] >= limit_px - 1e-8
             and abs(closes[i] - highs[i]) <= 1e-6
             and pct_chg[i] >= min_pct
         ):
