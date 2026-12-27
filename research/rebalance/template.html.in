@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETF 调仓门槛对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f3;color:#132f3c;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1020px;margin:auto;padding:30px 24px 42px}header{border-top:4px solid #137266;padding-top:14px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.03em}h2{font-size:18px}
+small,p,footer{color:#4b636c;font-size:14px}.controls,.cards{display:grid;gap:12px;margin:20px 0 12px}
+.controls{grid-template-columns:1fr 1.4fr 1fr}.cards{grid-template-columns:repeat(4,1fr)}label{font-size:13px;font-weight:600}
+select{display:block;width:100%;padding:10px;border:1px solid #91aaa9;border-radius:7px;margin-top:5px;font:16px system-ui;background:white;color:inherit}
+article,section{border-radius:10px;border:1px solid #dce5e3;background:white;padding:16px 19px}
+section{margin:14px 0}strong{display:block;font-size:26px;color:#075f58}#chart{display:block;width:100%;height:auto}
+#explain{font-size:14px;border-left:3px solid #34877c;padding-left:11px}
+table{width:100%;border-collapse:collapse;text-align:right}th,td{padding:6px 2px;border-bottom:1px solid #e4ecea}
+th{font-size:14px;color:#50616c}th:first-child,td:first-child{text-align:left}
+#pick{color:#097265;font-weight:650;min-height:23px}footer{margin-top:16px}
+@media(max-width:660px){main{padding:20px 12px}.controls{grid-template-columns:1fr 1fr}.controls label:nth-child(2){grid-column:1/-1;grid-row:1}.cards{grid-template-columns:1fr 1fr;gap:8px}article,section{padding:12px}strong{font-size:22px}table{font-size:13px}small,p,footer{font-size:13px}}
+</style>
+<main>
+<header><h1>调仓门槛能省下多少交易？</h1>
+<p>2022.04.01 — 2026.12.25　·　本金 10 万元，次月起每月加 3,000 元，合计 26.8 万元</p></header>
+<div class="controls">
+<label>红利目标超过 35% 的部分<select id="fund"><option value="现金">留现金</option><option value="10年">买 10 年国债 ETF</option></select></label>
+<label>检查和交易方式<select id="mode"><option value="M">每月检查买卖</option><option value="Q">每季检查买卖</option><option value="T">每月补买，卖出设门槛</option><option value="R">每月补买，另查红利上限</option><option value="A" selected>每月补买，另查四只上限</option></select></label>
+<label>偏离目标的绝对幅度<select id="band"><option>3</option><option selected>5</option><option>8</option></select></label>
+</div>
+<p id="explain"></p>
+<div class="cards" id="cards" aria-live="polite"></div>
+<section><h2>换个时间开始，年化还能提高吗？</h2>
+<p id="summary"></p>
+<svg style="cursor:pointer" id="chart" viewBox="0 0 900 180" role="img" aria-label="按开始日期排列的33个两年窗口年化收益差，单位为百分点"></svg>
+<p aria-live="polite" id="pick"></p><p>纵轴根据当前最大绝对差自动缩放。每根柱代表一个两年窗口，按起始月排列。绿色高于原规则，橙色低于原规则。窗口相互重叠，不能当作独立试验。点击柱子可看差额。</p>
+</section>
+<section><h2>同一资金用途下的账户对比</h2>
+<table><thead><tr><th>指标</th><th>原规则</th><th>所选规则</th></tr></thead><tbody id="rows"></tbody></table></section>
+<footer>原规则每月更新风险平价目标并补低配，季度卖超配，目标改变时可交易对应品种。所有方案保留纳指溢价停买与 AI 估值信号，信号切换当日优先处理。每手 100 份，佣金万三最低 5 元，滑点万二，现金年息假设 2%。仓位上限用于计算目标，实际持仓会随价格波动。历史模拟仅供比较。</footer>
+</main>
+<script>
+const payload=/*DATA*/null;
+const el=id=>document.getElementById(id);
+const pct=x=>(x*100).toFixed(2)+'%', money=x=>Math.round(x).toLocaleString('zh-CN')+' 元', signed=(x,n)=>(x>0?'+':'')+x.toFixed(n);
+for(const opt of el('band').options){opt.value=opt.textContent;opt.textContent+=' 个百分点'}
+function draw(){
+ const mode=el('mode').value, band=el('band').value, group=payload.data[el('fund').value];
+ const key=(mode==='Q'?'季':'月')+band+({M:'',Q:'',T:'补',R:'补限',A:'补全限'}[mode]);
+ const a=group['原规则'], b=group[key], v=b.delta;
+ const extra=mode==='A'?'每月另查纳指 50%、AI 20%、红利 35%、黄金 50% 上限，超限就卖回目标，国债目标归零时清仓。':mode==='R'?'每月另查红利 35% 上限，超限就卖回目标，国债目标归零时清仓。':'';
+ el('explain').textContent=(mode==='Q'?'每季首个交易日': '每月首个交易日')+(['M','Q'].includes(mode)?'检查各只 ETF，偏离至少 '+band+' 个百分点才买卖。':'可用现金补低配，超配至少 '+band+' 个百分点才常规卖出。')+extra+'触发后尽量调回目标。';
+ el('cards').innerHTML=[['资金年化',pct(b.XIRR),signed((b.XIRR-a.XIRR)*100,2)+' 个百分点'],['最大回撤',pct(b.最大回撤),(b.最大回撤>=a.最大回撤?'收窄 ':'扩大 ')+Math.abs((b.最大回撤-a.最大回撤)*100).toFixed(2)+' 个百分点'],['成交笔数',b.笔数+' 笔',signed(b.笔数-a.笔数,0)+' 笔'],['总费用',money(b.费用),signed(b.费用-a.费用,0)+' 元']].map(([k,x,d])=>'<article>'+k+'<strong>'+x+'</strong><small>较原规则 '+d+'</small></article>').join('');
+ const med=[...v].sort((x,y)=>x-y)[16];
+ el('summary').textContent='33 个窗口中有 '+v.filter(x=>x>0.000001).length+' 个年化更高，差额中位数 '+signed(med,2)+' 个百分点。';
+ const peak=Math.max(...v.map(Math.abs)),scale=65/Math.max(peak,.01);
+ el('summary').textContent+=' 最大绝对差为 '+peak.toFixed(2)+' 个百分点。';
+ const chart=el('chart');
+ chart.innerHTML='<path stroke="#9baeb2" d="M10 80 H890"/>'+v.map((x,i)=>{
+  const h=Math.abs(x)*scale, left=14+26.6*i;
+  return '<g data-i="'+i+'"><rect x="'+left+'" width="25" height="150" fill="transparent"/><rect x="'+left+'" y="'+(x>0?80-h:80)+'" width="21" height="'+Math.max(h,.6)+'" fill="'+(x>0?'#10796e':x<0?'#bc6021':'#abb9bc')+'"/>' +([0,8,16,24,32].includes(i)?'<text x="'+(i===0?left:i===32?left+21:left+10)+'" y="173" text-anchor="'+(i===0?'start':i===32?'end':'middle')+'" font-size="19" fill="#50616c">'+payload.dates[i].slice(0,7)+'</text>':'')+'</g>';
+ }).join('');
+ function pick(i){el('pick').textContent=payload.dates[i]+' 开始的两年　年化差 '+signed(v[i],2)+' 个百分点'}
+ pick(v.findIndex(x=>Math.abs(x)===peak));
+ chart.onclick=e=>{const g=e.target.closest('g');if(g)pick(+g.dataset.i)};
+ el('rows').innerHTML=[['期末资产','期末资产',money],['有交易的天数','交易日数'],['卖出笔数','卖出笔数'],['红利仓位峰值','红利峰值',pct],['AI 仓位峰值','AI峰值',pct],['组合平均偏离','平均偏离',pct]].map(([k,col,f=String])=>'<tr><td>'+k+'</td><td>'+f(a[col])+'</td><td>'+f(b[col])+'</td></tr>').join('');
+}
+for(const id of ['fund','mode','band'])el(id).onchange=draw;
+draw();
+</script></html>

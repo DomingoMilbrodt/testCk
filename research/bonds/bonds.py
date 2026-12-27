@@ -26,22 +26,26 @@ assert all(np.isfinite(x).all() and (x>0).all() for x in PRICE.values())
 
 
 @lru_cache(None)
-def targets(mode, cap, share, fund):
+def targets(mode, cap, share, fund, freq="M"):
     """先分配防守资产，再计算四只原基金的目标，最后叠加停买和估值。"""
     if (mode not in MODES or fund not in FUNDS or not .2 <= cap <= .5
             or not 0 <= share <= .4 or (mode!="固定" and share)
             or (mode=="重分配" and fund!="现金")):
         raise ValueError("配置组合无效")
+    if freq not in ("M","Q"):
+        raise ValueError("目标只支持月度或季度更新")
+    raw = RAW if freq=="M" else dyn.path("erc",60,freq)
+    base = BASE if freq=="M" else dyn.capped(60,freq,0,0.,.5)
     weights = np.full((len(DATES),5),np.nan)
-    for i in np.flatnonzero(~DATES.to_period("M").duplicated() & (np.arange(len(DATES))>=FIRST)):
+    for i in np.flatnonzero(~DATES.to_period(freq).duplicated() & (np.arange(len(DATES))>=FIRST)):
         if mode=="超额":
-            w = BASE.iloc[i].to_numpy(copy=True)
+            w = base.iloc[i].to_numpy(copy=True)
             reserve = max(w[2]-cap,0.)
             w[2] -= reserve
         else:
             reserve = share
             limits = np.array([.50,.20,cap,.50])/(1-reserve)
-            w = dyn.apply_caps(RAW.iloc[i].to_numpy(),limits)*(1-reserve)
+            w = dyn.apply_caps(raw.iloc[i].to_numpy(),limits)*(1-reserve)
         weights[i,:4] = w
         weights[i,4] = reserve if fund!="现金" else 0.
     w = pd.DataFrame(weights,index=DATES).ffill().to_numpy(copy=True)
@@ -52,14 +56,17 @@ def targets(mode, cap, share, fund):
 
 
 def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST, stop=None,
-             rate=.02, cost=1., size=1., monthly=False, detail=False):
+             rate=.02, cost=1., size=1., monthly=False, detail=False, policy=None):
     """从空仓开始。债券除息日记录应收，发放后才能用于交易。"""
     if not FIRST<=start<(stop or len(DATES))<=len(DATES) or size<=0 or cost<0 or rate<=-1:
         raise ValueError("起止日期、资金或费用无效")
     days = DATES[start:stop]
     code = BONDS.get(fund,"511010")  # 纯现金组国债目标恒为零
     prices, dividends = PRICE[code], DIV[code]
-    goal = targets(mode,cap,share,fund)[start:stop]
+    if monthly and policy is not None:
+        raise ValueError("额外月卖与自定义交易规则不可同时使用")
+    freq = "M" if policy is None else policy.freq
+    goal = targets(mode,cap,share,fund,freq)[start:stop]
     changes = np.vstack([np.zeros(5,bool),np.diff(goal,axis=0)!=0])
     months = ~days.to_period("M").duplicated()
     quarters = ~days.to_period("Q").duplicated()
@@ -83,12 +90,16 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
             income += credit
         if months[i] or changes[i].any():
             prior = prices[k-1]
-            gap = goal[i]*(units@prior+cash+prior_due)-units*prior
+            prior_value = units@prior+cash+prior_due
+            gap = goal[i]*prior_value-units*prior
             adjust = changes[i].copy()
             if quarters[i]:
                 adjust[:] = True
             elif monthly and months[i]:
                 adjust[2] = True
+            buy = changes[i] | months[i]
+            if policy is not None:
+                adjust,buy = policy.masks(k,i==0,months[i],quarters[i],gap/prior_value,goal[i])
             for j in np.argsort(gap):
                 if not adjust[j] or gap[j]>=0:
                     continue
@@ -101,7 +112,7 @@ def simulate(mode="重分配", cap=.50, share=0., fund="现金", *, start=FIRST,
                     units[j] -= count
                     orders.append((dt,j,-count,p[j],fee))
             for j in np.argsort(-gap):
-                if gap[j]<=0 or not (months[i] or changes[i,j]) or (j==0 and BLOCK[k]):
+                if gap[j]<=0 or not buy[j] or (j==0 and BLOCK[k]):
                     continue
                 count = int(max(0.,min(gap[j],cash))/prior[j]//100)*100
                 while count:

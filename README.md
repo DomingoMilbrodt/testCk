@@ -12,6 +12,8 @@
 
 [红利低波限仓与国债 ETF](research/bonds/README.md) · [查看 35 组回测](research/bonds/results.csv)
 
+[调仓频率与偏离门槛](research/rebalance/README.md) · [下载离线对比页](research/rebalance/compare.html)
+
 ## 复现仓库中的报告
 
 在项目根目录使用 Python 3.11 或以上版本。安装后，以下计算直接读取随仓库提供的缓存。
